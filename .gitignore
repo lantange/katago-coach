@@ -1,0 +1,36 @@
+# OS & Editor
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+.idea/
+
+# KataGo weights & runtime logs
+*.bin.gz
+models/
+analysis_logs/
+gtp_logs/
+katago_logs/
+
+# Local secrets & machine-specific config
+.env
+.env.local
+.env.*.local
+config/coach.config.json
+
+# Local database files
+*.sqlite
+*.sqlite3
+*.db
+*.db-wal
+*.db-shm
+
+# Node / pnpm / TypeScript
+node_modules/
+dist/
+build/
+coverage/
+.turbo/
+*.tsbuildinfo
+npm-debug.log*
+pnpm-debug.log*

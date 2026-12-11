@@ -1,0 +1,44 @@
+{
+  "generatedAt": "2026-12-11T07:59:13+0800",
+  "engine": {
+    "name": "KataGo",
+    "version": "1.18.2",
+    "backend": "Metal (MPSGraph GPU-only on Apple M3 Max)",
+    "rules": "chinese",
+    "reportAnalysisWinratesAs": "BLACK"
+  },
+  "models": {
+    "mainModel": "kata1-b18c384nbt-s9996604416-d4316597426.bin.gz",
+    "humanModel": "b18c384nbt-humanv0.bin.gz"
+  },
+  "files": [
+    {
+      "file": "01_board_sizes.json",
+      "sizeKB": 80.8
+    },
+    {
+      "file": "02_move_diagnosis.json",
+      "sizeKB": 81.2
+    },
+    {
+      "file": "03_dead_group_ownership.json",
+      "sizeKB": 34.7
+    },
+    {
+      "file": "04_local_trial_allow_moves.json",
+      "sizeKB": 152.3
+    },
+    {
+      "file": "05_human_ranks_comparison.json",
+      "sizeKB": 105.3
+    },
+    {
+      "file": "06_full_game_analyze_turns.json",
+      "sizeKB": 545.9
+    },
+    {
+      "file": "07_edge_and_error_cases.json",
+      "sizeKB": 34.7
+    }
+  ]
+}
