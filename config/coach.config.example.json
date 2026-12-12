@@ -1,0 +1,23 @@
+{
+  "katago": {
+    "mode": "mock",
+    "fixturesDir": "./fixtures/katago",
+    "binaryPath": "katago",
+    "mainModelPath": "",
+    "humanModelPath": "",
+    "configPath": "./config/analysis.cfg"
+  },
+  "llm": {
+    "provider": "gemini",
+    "model": "gemini-3.8-flash",
+    "apiKey": "",
+    "proxy": ""
+  },
+  "storage": {
+    "gamesDir": "./data/games"
+  },
+  "server": {
+    "port": 3001,
+    "host": "127.0.0.1"
+  }
+}

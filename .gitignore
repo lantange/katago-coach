@@ -18,12 +18,13 @@ katago_logs/
 .env.*.local
 config/coach.config.json
 
-# Local database files
+# Local database & saved games
 *.sqlite
 *.sqlite3
 *.db
 *.db-wal
 *.db-shm
+data/games/
 
 # Node / pnpm / TypeScript
 node_modules/

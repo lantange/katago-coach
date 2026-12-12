@@ -1,0 +1,612 @@
+import { randomUUID } from 'node:crypto';
+import { z } from 'zod';
+import {
+  BoardAnnotationSchema,
+  BoardSizeSchema,
+  CoordStringSchema,
+  LocalRegionSchema,
+  MoveCoordSchema,
+  StoneColorSchema
+} from '@katago-coach/shared';
+import {
+  computeScoreDeltaForMover,
+  toPositionEvalSummary
+} from '../analyzer/featureExtractor.js';
+import {
+  inferLocalRegion,
+  type NamedBoardArea
+} from '../analyzer/localRegion.js';
+import { gtpToPoint } from '../game/coords.js';
+import {
+  boardToHash,
+  cloneBoard,
+  getGroupAndLiberties,
+  opponentOf,
+  tryApplyMove
+} from '../game/rules.js';
+import { SessionError } from '../game/sessionManager.js';
+import { buildBidirectionalAllowMoves } from '../katago/types.js';
+import { ToolRegistry } from './registry.js';
+
+export function createCoachToolRegistry(): ToolRegistry {
+  const registry = new ToolRegistry();
+
+  // 1. evaluate_position
+  registry.register({
+    name: 'evaluate_position',
+    description:
+      '调用 KataGo 评估当前盘面，返回黑棋视角胜率、目差、Top 3 推荐着法与后续变化图 PV，以及上一手（若有缓存）的分析对比。',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        maxVisits: { type: 'INTEGER', description: '搜索访问次数，默认 200' }
+      }
+    },
+    schema: z.object({
+      maxVisits: z.number().int().min(10).max(1000).optional()
+    }),
+    execute: async (args, { session, katagoEngine }) => {
+      const snap = session.getSnapshot();
+      const moves = session.getMovesHistory().map((m) => [m.player, m.coord] as ['B' | 'W', string]);
+      const allowMoves =
+        snap.boardMode === 'local_trial' && snap.localRegion
+          ? buildBidirectionalAllowMoves(snap.boardSize, snap.localRegion, 12)
+          : undefined;
+
+      const res = await katagoEngine.analyze({
+        id: `eval_${snap.gameId}_t${snap.turn}_${Date.now()}`,
+        boardXSize: snap.boardSize,
+        boardYSize: snap.boardSize,
+        rules: 'chinese',
+        komi: snap.komi,
+        moves,
+        maxVisits: args.maxVisits ?? 200,
+        allowMoves
+      });
+
+      const summary = toPositionEvalSummary(res);
+      session.cacheTurnEvaluation(snap.turn, summary);
+
+      const prevTurnEval = snap.turn > 0 ? session.getCachedTurnEvaluation(snap.turn - 1) : null;
+      const lastMoveScoreDelta =
+        prevTurnEval && snap.lastMove
+          ? computeScoreDeltaForMover(
+              snap.lastMove.player,
+              prevTurnEval.blackScoreLead,
+              summary.blackScoreLead
+            )
+          : undefined;
+
+      // Local liberty info around last move if non-pass
+      let lastMoveLiberties: number | undefined;
+      if (snap.lastMove && snap.lastMove.coord !== 'pass') {
+        const pt = gtpToPoint(snap.lastMove.coord, snap.boardSize);
+        if (pt) {
+          lastMoveLiberties = getGroupAndLiberties(snap.board, pt)?.liberties.length;
+        }
+      }
+
+      return {
+        ok: true,
+        data: {
+          turn: snap.turn,
+          nextPlayer: snap.nextPlayer,
+          lastMove: snap.lastMove ? { player: snap.lastMove.player, coord: snap.lastMove.coord } : null,
+          lastMoveLiberties,
+          lastMoveScoreDelta,
+          cachedPrevTurnTopMoves: prevTurnEval?.topMoves ?? null,
+          evaluation: summary
+        }
+      };
+    }
+  });
+
+  // 2. simulate_line
+  registry.register({
+    name: 'simulate_line',
+    description:
+      '推演学生提出的假设着法序列（例如“如果我下在 D4 会怎样？”），严格校验合法性并调用 KataGo 返回目差对比与后续 PV。',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        moves: {
+          type: 'ARRAY',
+          items: { type: 'STRING' },
+          description: '从当前轮次开始的假设着法坐标序列，例如 ["D4"] 或 ["D4", "E5"]'
+        }
+      },
+      required: ['moves']
+    },
+    schema: z.object({
+      moves: z.array(MoveCoordSchema).min(1).max(6)
+    }),
+    execute: async (args, { session, katagoEngine }) => {
+      const snap = session.getSnapshot();
+      let board = cloneBoard(snap.board);
+      let player = snap.nextPlayer;
+      let prevHash2 = session.getPrevBoardHashBeforeOpponent();
+      let prevHash1 = boardToHash(board);
+
+      const simTuples: Array<['B' | 'W', string]> = [];
+      for (const coord of args.moves) {
+        const applied = tryApplyMove(board, player, coord, prevHash2);
+        if (!applied.ok) {
+          return {
+            ok: false,
+            errorCode: 'ILLEGAL_MOVE',
+            errorMessage: `假设着法 ${coord} 不合法：${applied.message}`
+          };
+        }
+        simTuples.push([player, coord]);
+        board = applied.board;
+        prevHash2 = prevHash1;
+        prevHash1 = applied.boardHash;
+        player = opponentOf(player);
+      }
+
+      const baseMoves = session.getMovesHistory().map((m) => [m.player, m.coord] as ['B' | 'W', string]);
+      const baseRes = await katagoEngine.analyze({
+        id: `sim_base_${Date.now()}`,
+        boardXSize: snap.boardSize,
+        boardYSize: snap.boardSize,
+        rules: 'chinese',
+        komi: snap.komi,
+        moves: baseMoves,
+        maxVisits: 120
+      });
+      const afterRes = await katagoEngine.analyze({
+        id: `sim_after_${Date.now()}`,
+        boardXSize: snap.boardSize,
+        boardYSize: snap.boardSize,
+        rules: 'chinese',
+        komi: snap.komi,
+        moves: [...baseMoves, ...simTuples],
+        maxVisits: 160
+      });
+
+      const scoreDeltaForFirstMover = computeScoreDeltaForMover(
+        snap.nextPlayer,
+        baseRes.response.rootInfo.scoreLead,
+        afterRes.response.rootInfo.scoreLead
+      );
+
+      return {
+        ok: true,
+        data: {
+          simulatedMoves: simTuples,
+          scoreDeltaForMover: scoreDeltaForFirstMover,
+          afterEvaluation: toPositionEvalSummary(afterRes)
+        }
+      };
+    }
+  });
+
+  // 3. infer_local_region
+  registry.register({
+    name: 'infer_local_region',
+    description:
+      '根据方位（top_left/top_right/bottom_left/bottom_right/center）或锚点坐标自动推导局部试炼矩形框。',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        area: {
+          type: 'STRING',
+          enum: ['top_left', 'top_right', 'bottom_left', 'bottom_right', 'center'],
+          description: '棋盘方位名称'
+        },
+        anchorCoord: {
+          type: 'STRING',
+          description: '中心锚点坐标（如 R14），不传则默认围绕最后一手'
+        },
+        padding: {
+          type: 'INTEGER',
+          description: '外扩路数，默认 2'
+        }
+      }
+    },
+    schema: z.object({
+      area: z.enum(['top_left', 'top_right', 'bottom_left', 'bottom_right', 'center']).optional(),
+      anchorCoord: CoordStringSchema.optional(),
+      padding: z.number().int().min(1).max(5).optional()
+    }),
+    execute: async (args, { session }) => {
+      const snap = session.getSnapshot();
+      const lastNonPass = [...session.getMovesHistory()]
+        .reverse()
+        .find((m) => m.coord !== 'pass');
+      const region = inferLocalRegion(snap.boardSize, snap.board, {
+        area: args.area as NamedBoardArea | undefined,
+        anchorCoord: args.anchorCoord ?? lastNonPass?.coord,
+        padding: args.padding
+      });
+      return {
+        ok: true,
+        data: { region, boardSize: snap.boardSize }
+      };
+    }
+  });
+
+  // 4. play_move_for_user
+  registry.register({
+    name: 'play_move_for_user',
+    description:
+      '替学生在当前主线落一步棋（若不指定坐标则自动用 KataGo 选最优手），缓存该手前后的分析快照，并保持左盘锁定以便学生追问原因。',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        coord: {
+          type: 'STRING',
+          description: '可选指定坐标；不传则自动使用 KataGo 最优手'
+        }
+      }
+    },
+    schema: z.object({
+      coord: CoordStringSchema.optional()
+    }),
+    execute: async (args, { session, katagoEngine, collector }) => {
+      const snap = session.getSnapshot();
+      const moves = session.getMovesHistory().map((m) => [m.player, m.coord] as ['B' | 'W', string]);
+      const evalRes = await katagoEngine.analyze({
+        id: `assist_${snap.gameId}_t${snap.turn}_${Date.now()}`,
+        boardXSize: snap.boardSize,
+        boardYSize: snap.boardSize,
+        rules: 'chinese',
+        komi: snap.komi,
+        moves,
+        maxVisits: 200
+      });
+
+      const beforeSummary = toPositionEvalSummary(evalRes);
+      session.cacheTurnEvaluation(snap.turn, beforeSummary);
+
+      const chosen =
+        args.coord?.toUpperCase() ??
+        evalRes.response.moveInfos.find((m) => m.move.toLowerCase() !== 'pass')?.move.toUpperCase();
+
+      if (!chosen) {
+        return {
+          ok: false,
+          errorCode: 'ILLEGAL_MOVE',
+          errorMessage: '当前盘面没有可推荐的落子点'
+        };
+      }
+
+      const afterSnap = session.assistPlayMoveForUser(chosen);
+
+      // Attach standard choices for Scenario 1
+      collector.choices = [
+        { id: 'ask_why_move', label: '为什么要下这里？', action: 'continue_chat' },
+        { id: 'undo_assisted', label: '不满意，撤回这一步', action: 'undo_assisted_move' },
+        { id: 'let_ai_continue', label: '明白了，让对手继续', action: 'let_ai_respond' }
+      ];
+
+      return {
+        ok: true,
+        data: {
+          playedCoord: chosen,
+          turn: afterSnap.turn,
+          topMovesBefore: beforeSummary.topMoves
+        }
+      };
+    }
+  });
+
+  // 5. demonstrate_variation
+  registry.register({
+    name: 'demonstrate_variation',
+    description:
+      '将 KataGo 返回的合法变化图（PV）推送为右侧可点击变化图卡片，学生在左侧棋盘只读步进观看。严禁编造非法坐标。',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        title: { type: 'STRING', description: '变化图标题，如“正解后续变化”或“若脱先的惩罚”' },
+        moves: {
+          type: 'ARRAY',
+          items: { type: 'STRING' },
+          description: '从当前盘面出发的合法着法坐标数组'
+        },
+        description: { type: 'STRING', description: '简短说明' }
+      },
+      required: ['title', 'moves']
+    },
+    schema: z.object({
+      title: z.string().min(1).max(60),
+      moves: z.array(MoveCoordSchema).min(1).max(16),
+      description: z.string().max(200).optional()
+    }),
+    execute: async (args, { session, collector }) => {
+      const snap = session.getSnapshot();
+      let board = cloneBoard(snap.board);
+      let player = snap.nextPlayer;
+      let prevHash2 = session.getPrevBoardHashBeforeOpponent();
+      let prevHash1 = boardToHash(board);
+
+      const validatedMoves: Array<{ player: 'B' | 'W'; coord: string }> = [];
+      for (const coord of args.moves) {
+        const applied = tryApplyMove(board, player, coord, prevHash2);
+        if (!applied.ok) {
+          return {
+            ok: false,
+            errorCode: 'ILLEGAL_MOVE',
+            errorMessage: `变化图第 ${validatedMoves.length + 1} 手 ${coord} 非法：${applied.message}`
+          };
+        }
+        validatedMoves.push({ player, coord });
+        board = applied.board;
+        prevHash2 = prevHash1;
+        prevHash1 = applied.boardHash;
+        player = opponentOf(player);
+      }
+
+      const card = {
+        variationId: randomUUID().slice(0, 8),
+        title: args.title,
+        baseTurn: snap.turn,
+        baseBoard: cloneBoard(snap.board),
+        moves: validatedMoves,
+        description: args.description
+      };
+      collector.variations.push(card);
+
+      return {
+        ok: true,
+        data: { variationId: card.variationId, moveCount: validatedMoves.length }
+      };
+    }
+  });
+
+  // 6. annotate_board
+  registry.register({
+    name: 'annotate_board',
+    description: '在左侧棋盘指定坐标上绘制圆圈或文字标注（例如红圈标失误、绿圈标正解）。',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        annotations: {
+          type: 'ARRAY',
+          items: {
+            type: 'OBJECT',
+            properties: {
+              coord: { type: 'STRING' },
+              kind: { type: 'STRING', enum: ['circle', 'triangle', 'square', 'label'] },
+              color: { type: 'STRING', enum: ['red', 'green', 'blue', 'amber'] },
+              text: { type: 'STRING' }
+            },
+            required: ['coord', 'kind']
+          }
+        }
+      },
+      required: ['annotations']
+    },
+    schema: z.object({
+      annotations: z.array(BoardAnnotationSchema).max(12)
+    }),
+    execute: async (args, { session }) => {
+      const snap = session.getSnapshot();
+      for (const ann of args.annotations) {
+        if (!gtpToPoint(ann.coord, snap.boardSize)) {
+          return {
+            ok: false,
+            errorCode: 'ILLEGAL_MOVE',
+            errorMessage: `标注坐标 ${ann.coord} 超出 ${snap.boardSize}×${snap.boardSize} 棋盘范围`
+          };
+        }
+      }
+      session.setAnnotations(
+        args.annotations.map((a) => ({ ...a, color: a.color ?? 'green' }))
+      );
+      return { ok: true, data: { count: args.annotations.length } };
+    }
+  });
+
+  // 7. manage_local_trial
+  registry.register({
+    name: 'manage_local_trial',
+    description:
+      '管理局部试炼场：preview（在棋盘预览范围并询问确认）、request_user_select（开放鼠标拉框）、start（正式开始局部厮杀并解锁框内棋盘）、exit（退出试炼无损回实战主线）。',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        action: {
+          type: 'STRING',
+          enum: ['preview', 'request_user_select', 'start', 'exit']
+        },
+        region: {
+          type: 'OBJECT',
+          properties: {
+            minRow: { type: 'INTEGER' },
+            maxRow: { type: 'INTEGER' },
+            minCol: { type: 'INTEGER' },
+            maxCol: { type: 'INTEGER' }
+          }
+        }
+      },
+      required: ['action']
+    },
+    schema: z.object({
+      action: z.enum(['preview', 'request_user_select', 'start', 'exit']),
+      region: LocalRegionSchema.optional()
+    }),
+    execute: async (args, { session, collector }) => {
+      if (args.action === 'preview') {
+        const snap = session.getSnapshot();
+        const region =
+          args.region ??
+          inferLocalRegion(snap.boardSize, snap.board, {
+            anchorCoord: snap.lastMove?.coord !== 'pass' ? snap.lastMove?.coord : undefined
+          });
+        session.setPreviewLocalRegion(region);
+        collector.choices = [
+          {
+            id: 'start_local_trial_now',
+            label: '范围合适，开始局部厮杀',
+            action: 'start_local_trial',
+            payload: { region }
+          },
+          {
+            id: 'manual_select_region',
+            label: '让我在棋盘上重新框选',
+            action: 'select_region'
+          },
+          {
+            id: 'cancel_local_trial',
+            label: '算了，回到实战',
+            action: 'release_control'
+          }
+        ];
+        return { ok: true, data: { status: 'previewing', region } };
+      }
+
+      if (args.action === 'request_user_select') {
+        session.enterRegionSelecting();
+        return { ok: true, data: { status: 'waiting_for_user_drag_region' } };
+      }
+
+      if (args.action === 'start') {
+        const snap = session.enterLocalTrial(args.region);
+        return {
+          ok: true,
+          data: { status: 'started', localRegion: snap.localRegion, baseTurn: snap.localTrialBaseTurn }
+        };
+      }
+
+      const restored = session.exitLocalTrial();
+      return { ok: true, data: { status: 'exited', turn: restored.turn } };
+    }
+  });
+
+  // 8. game_session_action
+  registry.register({
+    name: 'game_session_action',
+    description:
+      '统一执行对局级操作：undo（悔棋两手）、save（保存当前棋局与对话）、list_games（列出本地存档）、load_game（打开存档）、new_game（新开对局，若有未保存改动会返回 NEEDS_SAVE_CONFIRMATION 提示确认）。',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        action: {
+          type: 'STRING',
+          enum: ['undo', 'save', 'list_games', 'load_game', 'new_game']
+        },
+        boardSize: { type: 'INTEGER', enum: [9, 13, 19] },
+        userColor: { type: 'STRING', enum: ['B', 'W'] },
+        gameId: { type: 'STRING' },
+        forceDiscardUnsaved: { type: 'BOOLEAN' }
+      },
+      required: ['action']
+    },
+    schema: z.object({
+      action: z.enum(['undo', 'save', 'list_games', 'load_game', 'new_game']),
+      boardSize: BoardSizeSchema.optional(),
+      userColor: StoneColorSchema.optional(),
+      gameId: z.string().optional(),
+      forceDiscardUnsaved: z.boolean().optional()
+    }),
+    execute: async (args, { session, collector }) => {
+      if (args.action === 'save') {
+        const saved = await session.saveGame();
+        return { ok: true, data: { savedGameId: saved.meta.gameId, updatedAt: saved.meta.updatedAt } };
+      }
+
+      if (args.action === 'list_games') {
+        const games = await session.listSavedGames();
+        return { ok: true, data: { games } };
+      }
+
+      if (args.action === 'undo') {
+        // Temporarily check if undo is valid by checking moves history & user turn
+        const snap = session.getSnapshot();
+        if (snap.nextPlayer !== snap.userColor) {
+          // If teacher just assisted a move, undo that single assisted move
+          const after = await session.releaseBoardControl({ onPendingAiTurn: 'undo_assisted_move' });
+          return { ok: true, data: { turn: after.turn, note: '已撤回刚才老师代走的这手棋' } };
+        }
+        // Release to perform validated undo cleanly
+        await session.releaseBoardControl();
+        const afterUndo = session.userUndo();
+        return { ok: true, data: { turn: afterUndo.turn } };
+      }
+
+      if (args.action === 'new_game') {
+        const snap = session.getSnapshot();
+        const boardSize = args.boardSize ?? snap.boardSize;
+        const userColor = args.userColor ?? snap.userColor;
+        try {
+          const next = await session.newGame({
+            boardSize,
+            userColor,
+            forceDiscardUnsaved: args.forceDiscardUnsaved ?? false
+          });
+          return { ok: true, data: { status: 'started_new_game', gameId: next.gameId, boardSize, userColor } };
+        } catch (err) {
+          if (err instanceof SessionError && err.code === 'UNSAVED_CHANGES') {
+            collector.choices = [
+              {
+                id: 'save_and_new',
+                label: '保存当前棋局并开新局',
+                action: 'save_and_new_game',
+                payload: { boardSize, userColor }
+              },
+              {
+                id: 'discard_and_new',
+                label: '不保存，直接开新局',
+                action: 'discard_and_new_game',
+                payload: { boardSize, userColor }
+              },
+              {
+                id: 'cancel_new',
+                label: '取消，继续下这盘',
+                action: 'release_control'
+              }
+            ];
+            return {
+              ok: false,
+              errorCode: 'NEEDS_SAVE_CONFIRMATION',
+              errorMessage: '当前对局有未保存改动，请向用户确认是否先保存再开新局。'
+            };
+          }
+          throw err;
+        }
+      }
+
+      if (args.action === 'load_game') {
+        if (!args.gameId) {
+          return { ok: false, errorCode: 'INVALID_ARGS', errorMessage: '缺少 gameId' };
+        }
+        const loaded = await session.loadGame(args.gameId, args.forceDiscardUnsaved ?? false);
+        return { ok: true, data: { status: 'loaded', gameId: loaded.gameId, turn: loaded.turn } };
+      }
+
+      return { ok: false, errorCode: 'INVALID_ARGS', errorMessage: '未知操作' };
+    }
+  });
+
+  // 9. release_board_control
+  registry.register({
+    name: 'release_board_control',
+    description:
+      '结束本次教学对话并将操作控制权交还给左侧棋盘。若刚替用户落子导致轮到对手，必须指定 onPendingAiTurn（let_ai_play 或 undo_assisted_move）。',
+    parameters: {
+      type: 'OBJECT',
+      properties: {
+        onPendingAiTurn: {
+          type: 'STRING',
+          enum: ['let_ai_play', 'undo_assisted_move']
+        }
+      }
+    },
+    schema: z.object({
+      onPendingAiTurn: z.enum(['let_ai_play', 'undo_assisted_move']).optional()
+    }),
+    execute: async (args, { session }) => {
+      const snap = await session.releaseBoardControl({
+        onPendingAiTurn: args.onPendingAiTurn
+      });
+      return {
+        ok: true,
+        data: { controlState: snap.controlState, turn: snap.turn, canPlayMove: snap.permissions.canPlayMove }
+      };
+    }
+  });
+
+  return registry;
+}

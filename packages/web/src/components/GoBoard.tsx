@@ -1,0 +1,522 @@
+import React, { useEffect, useMemo, useState } from 'react';
+import type { BoardSize, CellState, LocalRegion, SessionStateSnapshot } from '@katago-coach/shared';
+import type { ActiveVariationState } from '../store/useGameStore';
+
+const GTP_COLS = 'ABCDEFGHJKLMNOPQRST';
+
+function getStarPoints(boardSize: BoardSize): Array<[number, number]> {
+  if (boardSize === 9) {
+    return [
+      [2, 2],
+      [2, 6],
+      [4, 4],
+      [6, 2],
+      [6, 6]
+    ];
+  }
+  if (boardSize === 13) {
+    return [
+      [3, 3],
+      [3, 9],
+      [6, 6],
+      [9, 3],
+      [9, 9]
+    ];
+  }
+  return [
+    [3, 3],
+    [3, 9],
+    [3, 15],
+    [9, 3],
+    [9, 9],
+    [9, 15],
+    [15, 3],
+    [15, 9],
+    [15, 15]
+  ];
+}
+
+function pointToCoord(row: number, col: number, boardSize: BoardSize): string {
+  return `${GTP_COLS[col]}${boardSize - row}`;
+}
+
+function coordToPoint(coord: string, boardSize: BoardSize): { row: number; col: number } | null {
+  const upper = coord.toUpperCase();
+  const col = GTP_COLS.indexOf(upper[0]);
+  const rowNum = Number.parseInt(upper.slice(1), 10);
+  if (col < 0 || col >= boardSize || !Number.isInteger(rowNum) || rowNum < 1 || rowNum > boardSize) {
+    return null;
+  }
+  return { row: boardSize - rowNum, col };
+}
+
+interface GoBoardProps {
+  state: SessionStateSnapshot;
+  isSubmitting: boolean;
+  pendingCoord: string | null;
+  activeVariation: ActiveVariationState | null;
+  onPendingChange: (coord: string | null) => void;
+  onConfirmMove: (coord: string) => void;
+  onSelectRegion: (region: LocalRegion) => void;
+  onStepVariation: (delta: number) => void;
+  onCloseVariation: () => void;
+  onIllegalClick: (message: string) => void;
+}
+
+export const GoBoard: React.FC<GoBoardProps> = ({
+  state,
+  isSubmitting,
+  pendingCoord,
+  activeVariation,
+  onPendingChange,
+  onConfirmMove,
+  onSelectRegion,
+  onStepVariation,
+  onCloseVariation,
+  onIllegalClick
+}) => {
+  const [hoverCoord, setHoverCoord] = useState<string | null>(null);
+  const [dragStart, setDragStart] = useState<{ row: number; col: number } | null>(null);
+  const [dragCurrent, setDragCurrent] = useState<{ row: number; col: number } | null>(null);
+
+  const {
+    boardSize,
+    board,
+    boardMode,
+    localRegion,
+    permissions,
+    lastMove,
+    koPoint,
+    annotations,
+    userColor
+  } = state;
+
+  const isViewingVariation = activeVariation !== null;
+  const canPlayNow = permissions.canPlayMove && !isSubmitting && !isViewingVariation;
+  const isInLocalTrial = boardMode === 'local_trial' && localRegion !== null;
+  const hasVisibleRegionBox = localRegion !== null && !isViewingVariation;
+
+  // Build read-only display board + variation move numbers when previewing a variation card
+  const { displayBoard, variationNumbers } = useMemo(() => {
+    if (!activeVariation) {
+      return { displayBoard: board, variationNumbers: new Map<string, number>() };
+    }
+    const base: CellState[][] = (activeVariation.card.baseBoard ?? board).map((r) => [...r]);
+    const nums = new Map<string, number>();
+    const slice = activeVariation.card.moves.slice(0, activeVariation.step);
+    slice.forEach((m, idx) => {
+      if (m.coord === 'pass') return;
+      const pt = coordToPoint(m.coord, boardSize);
+      if (!pt) return;
+      base[pt.row][pt.col] = m.player;
+      nums.set(m.coord.toUpperCase(), idx + 1);
+    });
+    return { displayBoard: base, variationNumbers: nums };
+  }, [activeVariation, board, boardSize]);
+
+  const draftDragRegion: LocalRegion | null =
+    permissions.canSelectRegion && dragStart && dragCurrent
+      ? {
+          minRow: Math.min(dragStart.row, dragCurrent.row),
+          maxRow: Math.max(dragStart.row, dragCurrent.row),
+          minCol: Math.min(dragStart.col, dragCurrent.col),
+          maxCol: Math.max(dragStart.col, dragCurrent.col)
+        }
+      : null;
+
+  const boxToRender = draftDragRegion ?? (hasVisibleRegionBox ? localRegion : null);
+
+  const isCellInsideRegion = (row: number, col: number): boolean => {
+    if (!isInLocalTrial || !localRegion) return true;
+    const minRow = Math.min(localRegion.minRow, localRegion.maxRow);
+    const maxRow = Math.max(localRegion.minRow, localRegion.maxRow);
+    const minCol = Math.min(localRegion.minCol, localRegion.maxCol);
+    const maxCol = Math.max(localRegion.minCol, localRegion.maxCol);
+    return row >= minRow && row <= maxRow && col >= minCol && col <= maxCol;
+  };
+
+  // Support Space/Enter to confirm pending stone
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (!pendingCoord || !canPlayNow) return;
+      if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        onConfirmMove(pendingCoord);
+      } else if (e.key === 'Escape') {
+        onPendingChange(null);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [pendingCoord, canPlayNow, onConfirmMove, onPendingChange]);
+
+  const padding = 36;
+  const cell = boardSize === 19 ? 30 : boardSize === 13 ? 42 : 56;
+  const gridSpan = (boardSize - 1) * cell;
+  const svgSize = gridSpan + padding * 2;
+  const stoneRadius = cell * 0.45;
+  const stars = getStarPoints(boardSize);
+
+  const handleCellClick = (row: number, col: number) => {
+    if (isViewingVariation || permissions.canSelectRegion) return;
+    if (isSubmitting) return;
+    if (!permissions.canPlayMove) {
+      onIllegalClick(permissions.lockReason ?? '当前棋盘已锁定');
+      return;
+    }
+    if (!isCellInsideRegion(row, col)) {
+      onIllegalClick('局部试炼模式下只能在高亮框内落子');
+      return;
+    }
+    if (board[row][col] !== null) return;
+
+    const coord = pointToCoord(row, col, boardSize);
+    if (koPoint === coord) {
+      onIllegalClick('打劫禁着点，请先在别处寻劫材');
+      return;
+    }
+
+    if (pendingCoord === coord) {
+      onConfirmMove(coord);
+    } else {
+      onPendingChange(coord);
+    }
+  };
+
+  const handleCellMouseDown = (row: number, col: number) => {
+    if (!permissions.canSelectRegion) return;
+    setDragStart({ row, col });
+    setDragCurrent({ row, col });
+  };
+
+  const handleCellMouseUp = (row: number, col: number) => {
+    if (!permissions.canSelectRegion || !dragStart) return;
+    const region: LocalRegion = {
+      minRow: Math.min(dragStart.row, row),
+      maxRow: Math.max(dragStart.row, row),
+      minCol: Math.min(dragStart.col, col),
+      maxCol: Math.max(dragStart.col, col)
+    };
+    setDragStart(null);
+    setDragCurrent(null);
+    onSelectRegion(region);
+  };
+
+  return (
+    <div className="board-wrapper">
+      {isViewingVariation ? (
+        <div className="variation-bar">
+          <span>
+            📖 变化图演示：<strong>{activeVariation.card.title}</strong> ({activeVariation.step}/
+            {activeVariation.card.moves.length})
+          </span>
+          <div className="variation-controls">
+            <button
+              className="btn btn-xs"
+              disabled={activeVariation.step <= 0}
+              onClick={() => onStepVariation(-1)}
+            >
+              上一步
+            </button>
+            <button
+              className="btn btn-xs"
+              disabled={activeVariation.step >= activeVariation.card.moves.length}
+              onClick={() => onStepVariation(1)}
+            >
+              下一步
+            </button>
+            <button className="btn btn-primary btn-xs" onClick={onCloseVariation}>
+              退出变化图
+            </button>
+          </div>
+        </div>
+      ) : (
+        !permissions.canPlayMove && (
+          <div className="board-lock-banner" role="status">
+            🔒 {permissions.lockReason ?? '棋盘已锁定'}
+          </div>
+        )
+      )}
+
+      <svg
+        className={`go-board-svg ${!permissions.canPlayMove ? 'locked' : ''}`}
+        viewBox={`0 0 ${svgSize} ${svgSize}`}
+        aria-label="围棋棋盘"
+      >
+        <defs>
+          <radialGradient id="blackStoneGrad" cx="35%" cy="30%" r="70%">
+            <stop offset="0%" stopColor="#555" />
+            <stop offset="100%" stopColor="#111" />
+          </radialGradient>
+          <radialGradient id="whiteStoneGrad" cx="35%" cy="30%" r="70%">
+            <stop offset="0%" stopColor="#fff" />
+            <stop offset="100%" stopColor="#d9d9d9" />
+          </radialGradient>
+        </defs>
+
+        {/* Wood background */}
+        <rect
+          x={0}
+          y={0}
+          width={svgSize}
+          height={svgSize}
+          rx={10}
+          fill="#dcb35c"
+          stroke="#9c7830"
+          strokeWidth={2}
+        />
+
+        {/* Grid lines */}
+        {Array.from({ length: boardSize }, (_, i) => {
+          const offset = padding + i * cell;
+          return (
+            <g key={`grid-${i}`}>
+              <line
+                x1={padding}
+                y1={offset}
+                x2={padding + gridSpan}
+                y2={offset}
+                stroke="#3a2c12"
+                strokeWidth={1.1}
+              />
+              <line
+                x1={offset}
+                y1={padding}
+                x2={offset}
+                y2={padding + gridSpan}
+                stroke="#3a2c12"
+                strokeWidth={1.1}
+              />
+            </g>
+          );
+        })}
+
+        {/* Coordinate labels */}
+        {Array.from({ length: boardSize }, (_, i) => {
+          const pos = padding + i * cell;
+          const colLabel = GTP_COLS[i];
+          const rowLabel = String(boardSize - i);
+          return (
+            <g key={`coord-${i}`} fill="#5a4319" fontSize={11} fontWeight={600}>
+              <text x={pos} y={16} textAnchor="middle">
+                {colLabel}
+              </text>
+              <text x={pos} y={svgSize - 8} textAnchor="middle">
+                {colLabel}
+              </text>
+              <text x={14} y={pos + 4} textAnchor="middle">
+                {rowLabel}
+              </text>
+              <text x={svgSize - 14} y={pos + 4} textAnchor="middle">
+                {rowLabel}
+              </text>
+            </g>
+          );
+        })}
+
+        {/* Star points */}
+        {stars.map(([r, c]) => (
+          <circle
+            key={`star-${r}-${c}`}
+            cx={padding + c * cell}
+            cy={padding + r * cell}
+            r={3.5}
+            fill="#3a2c12"
+          />
+        ))}
+
+        {/* Intersections, stones, ko marker, hover & pending stone */}
+        {displayBoard.map((rowArr, r) =>
+          rowArr.map((stone, c) => {
+            const cx = padding + c * cell;
+            const cy = padding + r * cell;
+            const coord = pointToCoord(r, c, boardSize);
+            const isLast = !isViewingVariation && lastMove?.coord === coord;
+            const isKo = !isViewingVariation && koPoint === coord;
+            const isPending = !isViewingVariation && pendingCoord === coord;
+            const inRegion = isCellInsideRegion(r, c);
+            const isHover =
+              hoverCoord === coord && canPlayNow && inRegion && stone === null && !isKo;
+            const ann = !isViewingVariation ? annotations.find((a) => a.coord === coord) : undefined;
+            const varNum = variationNumbers.get(coord);
+
+            return (
+              <g
+                key={coord}
+                onClick={() => handleCellClick(r, c)}
+                onMouseDown={() => handleCellMouseDown(r, c)}
+                onMouseUp={() => handleCellMouseUp(r, c)}
+                onMouseEnter={() => {
+                  setHoverCoord(coord);
+                  if (permissions.canSelectRegion && dragStart) {
+                    setDragCurrent({ row: r, col: c });
+                  }
+                }}
+                onMouseLeave={() => setHoverCoord(null)}
+                style={{
+                  cursor: permissions.canSelectRegion
+                    ? 'crosshair'
+                    : canPlayNow && inRegion && stone === null && !isKo
+                      ? 'pointer'
+                      : 'default'
+                }}
+              >
+                {/* Dim outside local trial region */}
+                {isInLocalTrial && !inRegion && (
+                  <rect
+                    x={cx - cell / 2}
+                    y={cy - cell / 2}
+                    width={cell}
+                    height={cell}
+                    fill="rgba(17, 24, 39, 0.38)"
+                  />
+                )}
+                {/* Invisible click target */}
+                <rect
+                  x={cx - cell / 2}
+                  y={cy - cell / 2}
+                  width={cell}
+                  height={cell}
+                  fill="transparent"
+                />
+
+                {/* Ko forbidden square */}
+                {isKo && stone === null && (
+                  <rect
+                    x={cx - stoneRadius * 0.42}
+                    y={cy - stoneRadius * 0.42}
+                    width={stoneRadius * 0.84}
+                    height={stoneRadius * 0.84}
+                    fill="none"
+                    stroke="#d93025"
+                    strokeWidth={2}
+                  />
+                )}
+
+                {/* Hover ghost stone */}
+                {isHover && !isPending && (
+                  <circle
+                    cx={cx}
+                    cy={cy}
+                    r={stoneRadius}
+                    fill={userColor === 'B' ? '#111' : '#fff'}
+                    opacity={0.35}
+                  />
+                )}
+
+                {/* Pending stone (first click preview) */}
+                {isPending && stone === null && (
+                  <g>
+                    <circle
+                      cx={cx}
+                      cy={cy}
+                      r={stoneRadius}
+                      fill={userColor === 'B' ? 'url(#blackStoneGrad)' : 'url(#whiteStoneGrad)'}
+                      stroke="#1a73e8"
+                      strokeWidth={2.5}
+                      opacity={0.88}
+                    />
+                    <circle
+                      cx={cx}
+                      cy={cy}
+                      r={stoneRadius + 3}
+                      fill="none"
+                      stroke="#1a73e8"
+                      strokeDasharray="4 3"
+                      strokeWidth={1.6}
+                    />
+                  </g>
+                )}
+
+                {/* Committed stone */}
+                {stone !== null && (
+                  <circle
+                    cx={cx}
+                    cy={cy}
+                    r={stoneRadius}
+                    fill={stone === 'B' ? 'url(#blackStoneGrad)' : 'url(#whiteStoneGrad)'}
+                    stroke={stone === 'B' ? '#000' : '#999'}
+                    strokeWidth={1}
+                  />
+                )}
+
+                {/* Last move indicator */}
+                {isLast && stone !== null && (
+                  <circle
+                    cx={cx}
+                    cy={cy}
+                    r={stoneRadius * 0.36}
+                    fill="none"
+                    stroke={stone === 'B' ? '#fff' : '#111'}
+                    strokeWidth={2}
+                  />
+                )}
+
+                {/* Variation move number */}
+                {varNum !== undefined && stone !== null && (
+                  <text
+                    x={cx}
+                    y={cy + 4}
+                    textAnchor="middle"
+                    fontSize={Math.max(10, cell * 0.34)}
+                    fontWeight={700}
+                    fill={stone === 'B' ? '#fff' : '#111'}
+                  >
+                    {varNum}
+                  </text>
+                )}
+
+                {/* Agent annotation */}
+                {ann && (
+                  <circle
+                    cx={cx}
+                    cy={cy}
+                    r={stoneRadius * 0.65}
+                    fill="none"
+                    stroke={
+                      ann.color === 'red'
+                        ? '#e53935'
+                        : ann.color === 'blue'
+                          ? '#1e88e5'
+                          : ann.color === 'amber'
+                            ? '#fb8c00'
+                            : '#2e7d32'
+                    }
+                    strokeWidth={2.6}
+                  />
+                )}
+              </g>
+            );
+          })
+        )}
+        {/* Highlight bounding box for local_trial / preview / drag selection */}
+        {boxToRender && (
+          <rect
+            x={padding + Math.min(boxToRender.minCol, boxToRender.maxCol) * cell - cell / 2}
+            y={padding + Math.min(boxToRender.minRow, boxToRender.maxRow) * cell - cell / 2}
+            width={(Math.abs(boxToRender.maxCol - boxToRender.minCol) + 1) * cell}
+            height={(Math.abs(boxToRender.maxRow - boxToRender.minRow) + 1) * cell}
+            fill={draftDragRegion ? 'rgba(37, 99, 235, 0.12)' : 'none'}
+            stroke={draftDragRegion ? '#2563eb' : '#f59e0b'}
+            strokeWidth={3}
+            strokeDasharray="6 4"
+            pointerEvents="none"
+          />
+        )}
+      </svg>
+
+      {pendingCoord && canPlayNow && (
+        <div className="pending-hint">
+          已选点 <strong>{pendingCoord}</strong> — 原地再点一次（或按 Enter / 点确认）正式落子
+          <button className="btn btn-primary btn-xs" onClick={() => onConfirmMove(pendingCoord)}>
+            确认落子
+          </button>
+          <button className="btn btn-xs" onClick={() => onPendingChange(null)}>
+            取消
+          </button>
+        </div>
+      )}
+    </div>
+  );
+};
