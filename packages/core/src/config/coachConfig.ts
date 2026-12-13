@@ -77,6 +77,8 @@ export function resolveConfigPaths(config: CoachConfig, workspaceRoot: string): 
     katago: {
       ...config.katago,
       fixturesDir: resolveIfRelative(config.katago.fixturesDir),
+      mainModelPath: resolveIfRelative(config.katago.mainModelPath),
+      humanModelPath: resolveIfRelative(config.katago.humanModelPath),
       configPath: resolveIfRelative(config.katago.configPath)
     },
     storage: {

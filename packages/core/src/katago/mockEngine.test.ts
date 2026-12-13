@@ -3,7 +3,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { MockKataGoEngine } from './mockEngine.js';
-import { RealKataGoEngine } from './realEngine.js';
+import { buildKataGoAnalysisArgs, RealKataGoEngine } from './realEngine.js';
 import { buildBidirectionalAllowMoves, KataGoEngineError } from './types.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -160,5 +160,39 @@ describe('RealKataGoEngine subprocess JSON Lines protocol', () => {
     } finally {
       await engine.close();
     }
+  });
+
+  it('builds CLI arguments for katago analysis with optional human model', () => {
+    expect(
+      buildKataGoAnalysisArgs({
+        configPath: '/cfg/analysis.cfg',
+        mainModelPath: '/models/main.bin.gz',
+        humanModelPath: ''
+      })
+    ).toEqual([
+      'analysis',
+      '-config',
+      '/cfg/analysis.cfg',
+      '-model',
+      '/models/main.bin.gz',
+      '-quit-without-waiting'
+    ]);
+
+    expect(
+      buildKataGoAnalysisArgs({
+        configPath: '/cfg/analysis.cfg',
+        mainModelPath: '/models/main.bin.gz',
+        humanModelPath: '/models/human.bin.gz'
+      })
+    ).toEqual([
+      'analysis',
+      '-config',
+      '/cfg/analysis.cfg',
+      '-model',
+      '/models/main.bin.gz',
+      '-human-model',
+      '/models/human.bin.gz',
+      '-quit-without-waiting'
+    ]);
   });
 });

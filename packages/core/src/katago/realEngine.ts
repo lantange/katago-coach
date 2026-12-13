@@ -18,35 +18,85 @@ export interface RealKataGoEngineOptions {
   requestTimeoutMs?: number;
 }
 
+export interface KataGoCliConfig {
+  configPath: string;
+  mainModelPath: string;
+  humanModelPath?: string;
+}
+
+export function buildKataGoAnalysisArgs(cfg: KataGoCliConfig): string[] {
+  const args = ['analysis', '-config', cfg.configPath, '-model', cfg.mainModelPath];
+  if (cfg.humanModelPath && cfg.humanModelPath.trim().length > 0) {
+    args.push('-human-model', cfg.humanModelPath.trim());
+  }
+  args.push('-quit-without-waiting');
+  return args;
+}
+
 interface PendingQuery {
   resolve: (res: KataGoAnalyzeResult) => void;
   reject: (err: Error) => void;
   timer: ReturnType<typeof setTimeout>;
 }
 
+const MAX_STDERR_LINES = 20;
+
 /**
  * Production KataGo Analysis child-process adapter (stdin/stdout JSON Lines).
- * Supports out-of-order concurrent responses, error-first parsing, and clean shutdown.
+ * Supports out-of-order concurrent responses, error-first parsing, stderr draining,
+ * and clean shutdown.
  */
 export class RealKataGoEngine implements KataGoEngine {
   private readonly options: RealKataGoEngineOptions;
   private proc: ChildProcessWithoutNullStreams | null = null;
   private rl: readline.Interface | null = null;
+  private stderrRl: readline.Interface | null = null;
+  private recentStderr: string[] = [];
   private readonly pending = new Map<string, PendingQuery>();
 
   constructor(options: RealKataGoEngineOptions) {
     this.options = options;
   }
 
+  private rejectAllPending(err: Error): void {
+    for (const [, entry] of this.pending) {
+      clearTimeout(entry.timer);
+      entry.reject(err);
+    }
+    this.pending.clear();
+  }
+
+  private cleanupStreams(): void {
+    this.rl?.close();
+    this.rl = null;
+    this.stderrRl?.close();
+    this.stderrRl = null;
+    this.proc = null;
+  }
+
   private ensureStarted(): ChildProcessWithoutNullStreams {
-    if (this.proc && !this.proc.killed) {
+    if (this.proc && !this.proc.killed && this.proc.exitCode === null) {
       return this.proc;
     }
 
+    this.recentStderr = [];
     const proc = spawn(this.options.binaryPath, this.options.args, {
       stdio: ['pipe', 'pipe', 'pipe']
     });
     this.proc = proc;
+
+    // Drain stderr continuously so the OS pipe buffer never fills and deadlocks KataGo,
+    // while retaining the latest lines for clear crash diagnostics.
+    const stderrRl = readline.createInterface({ input: proc.stderr });
+    this.stderrRl = stderrRl;
+    stderrRl.on('line', (line) => {
+      const trimmed = line.trim();
+      if (!trimmed) return;
+      this.recentStderr.push(trimmed);
+      if (this.recentStderr.length > MAX_STDERR_LINES) {
+        this.recentStderr.shift();
+      }
+    });
 
     const rl = readline.createInterface({ input: proc.stdout });
     this.rl = rl;
@@ -102,18 +152,24 @@ export class RealKataGoEngine implements KataGoEngine {
       entry.resolve({ response: parsed.data, source: 'katago_real' });
     });
 
-    proc.on('exit', (code, signal) => {
+    proc.on('error', (spawnErr) => {
       const err = new KataGoEngineError(
-        `KataGo process exited unexpectedly (code=${code}, signal=${signal})`
+        `Failed to start KataGo process (${this.options.binaryPath}): ${spawnErr.message}`
       );
-      for (const [, entry] of this.pending) {
-        clearTimeout(entry.timer);
-        entry.reject(err);
-      }
-      this.pending.clear();
-      this.proc = null;
-      this.rl?.close();
-      this.rl = null;
+      this.rejectAllPending(err);
+      this.cleanupStreams();
+    });
+
+    proc.on('exit', (code, signal) => {
+      const stderrTail =
+        this.recentStderr.length > 0
+          ? ` | stderr: ${this.recentStderr.slice(-5).join(' ; ')}`
+          : '';
+      const err = new KataGoEngineError(
+        `KataGo process exited unexpectedly (code=${code}, signal=${signal})${stderrTail}`
+      );
+      this.rejectAllPending(err);
+      this.cleanupStreams();
     });
 
     return proc;
@@ -122,7 +178,7 @@ export class RealKataGoEngine implements KataGoEngine {
   async analyze(request: KataGoAnalysisRequest): Promise<KataGoAnalyzeResult> {
     const req = KataGoAnalysisRequestSchema.parse(request);
     const proc = this.ensureStarted();
-    const timeoutMs = this.options.requestTimeoutMs ?? 30_000;
+    const timeoutMs = this.options.requestTimeoutMs ?? 60_000;
 
     return new Promise<KataGoAnalyzeResult>((resolve, reject) => {
       const timer = setTimeout(() => {
@@ -136,16 +192,16 @@ export class RealKataGoEngine implements KataGoEngine {
   }
 
   async close(): Promise<void> {
-    for (const [, entry] of this.pending) {
-      clearTimeout(entry.timer);
-      entry.reject(new KataGoEngineError('KataGoEngine closed'));
+    this.rejectAllPending(new KataGoEngineError('KataGoEngine closed'));
+    const proc = this.proc;
+    this.cleanupStreams();
+    if (proc && !proc.killed && proc.exitCode === null) {
+      try {
+        proc.stdin.end();
+      } catch {
+        // ignore broken pipe on shutdown
+      }
+      proc.kill('SIGTERM');
     }
-    this.pending.clear();
-    this.rl?.close();
-    this.rl = null;
-    if (this.proc && !this.proc.killed) {
-      this.proc.kill('SIGTERM');
-    }
-    this.proc = null;
   }
 }

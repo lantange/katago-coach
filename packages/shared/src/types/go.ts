@@ -3,6 +3,47 @@ import { z } from 'zod';
 export const BoardSizeSchema = z.union([z.literal(9), z.literal(13), z.literal(19)]);
 export type BoardSize = z.infer<typeof BoardSizeSchema>;
 
+export const OpponentProfileSchema = z.enum([
+  'superhuman',
+  'rank_20k',
+  'rank_15k',
+  'rank_10k',
+  'rank_5k',
+  'rank_1k',
+  'rank_1d',
+  'rank_3d',
+  'rank_5d',
+  'rank_7d',
+  'rank_9d',
+  'proyear_2020'
+]);
+export type OpponentProfile = z.infer<typeof OpponentProfileSchema>;
+
+export interface OpponentProfileOption {
+  value: OpponentProfile;
+  label: string;
+  shortLabel: string;
+}
+
+export const OPPONENT_PROFILE_OPTIONS: readonly OpponentProfileOption[] = [
+  { value: 'superhuman', label: '超人类 (KataGo 主干)', shortLabel: '超人类' },
+  { value: 'rank_20k', label: '人类 20k (入门)', shortLabel: '20k' },
+  { value: 'rank_15k', label: '人类 15k (初学)', shortLabel: '15k' },
+  { value: 'rank_10k', label: '人类 10k (业余初级)', shortLabel: '10k' },
+  { value: 'rank_5k', label: '人类 5k (业余中级)', shortLabel: '5k' },
+  { value: 'rank_1k', label: '人类 1k (准段)', shortLabel: '1k' },
+  { value: 'rank_1d', label: '人类 1d (业余 1 段)', shortLabel: '1d' },
+  { value: 'rank_3d', label: '人类 3d (业余 3 段)', shortLabel: '3d' },
+  { value: 'rank_5d', label: '人类 5d (业余 5 段)', shortLabel: '5d' },
+  { value: 'rank_7d', label: '人类 7d (业余 7 段)', shortLabel: '7d' },
+  { value: 'rank_9d', label: '人类 9d (业余 9 段)', shortLabel: '9d' },
+  { value: 'proyear_2020', label: '人类职业 (2020)', shortLabel: '职业' }
+] as const;
+
+export function getOpponentProfileLabel(profile: OpponentProfile): string {
+  return OPPONENT_PROFILE_OPTIONS.find((o) => o.value === profile)?.label ?? profile;
+}
+
 export const StoneColorSchema = z.enum(['B', 'W']);
 export type StoneColor = z.infer<typeof StoneColorSchema>;
 
@@ -64,6 +105,7 @@ export const SavedGameMetaSchema = z.object({
   updatedAt: z.string(),
   boardSize: BoardSizeSchema,
   userColor: StoneColorSchema,
+  opponentProfile: OpponentProfileSchema.optional(),
   komi: z.number(),
   rules: z.literal('chinese'),
   moveCount: z.number().int().min(0),

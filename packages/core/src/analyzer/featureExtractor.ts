@@ -2,6 +2,7 @@ import type {
   BoardSize,
   CellState,
   GameResult,
+  OpponentProfile,
   PositionEvalSummary,
   StoneColor
 } from '@katago-coach/shared';
@@ -133,6 +134,78 @@ export function filterAndRenormalizeLocalPolicy(
     .sort((a, b) => b.normalizedPrior - a.normalizedPrior);
 
   return { totalRawPrior, candidates };
+}
+
+export function getHumanSamplingTemperature(profile: OpponentProfile): number {
+  if (profile === 'proyear_2020' || profile === 'rank_9d' || profile === 'rank_7d') {
+    return 0.45;
+  }
+  if (profile === 'rank_5d' || profile === 'rank_3d' || profile === 'rank_1d') {
+    return 0.65;
+  }
+  return 0.85;
+}
+
+/**
+ * Sample a human-like legal move from KataGo's `humanPolicy` distribution.
+ * Callers must pass pre-validated `legalCoords` (already checking suicide, simple ko,
+ * and `allowMoves` bounds when in local_trial).
+ */
+export function sampleHumanMoveFromPolicy(
+  boardSize: BoardSize,
+  humanPolicy: number[],
+  legalCoords: string[],
+  options?: {
+    temperature?: number;
+    maxCandidates?: number;
+    rng?: () => number;
+  }
+): string | null {
+  if (humanPolicy.length !== boardSize * boardSize + 1 || legalCoords.length === 0) {
+    return null;
+  }
+
+  const entries: Array<{ coord: string; prior: number }> = [];
+  for (const rawCoord of legalCoords) {
+    const coord = rawCoord.toUpperCase();
+    const pt = gtpToPoint(coord, boardSize);
+    if (!pt) continue;
+    const prior = humanPolicy[pointToFlatIndex(pt, boardSize)];
+    if (prior > 0) {
+      entries.push({ coord, prior });
+    }
+  }
+
+  if (entries.length === 0) {
+    return null;
+  }
+
+  entries.sort((a, b) => b.prior - a.prior);
+  const maxCandidates = options?.maxCandidates ?? 12;
+  const topPrior = entries[0].prior;
+  const filtered = entries
+    .slice(0, maxCandidates)
+    .filter((e) => e.prior >= topPrior * 0.03);
+
+  const pool = filtered.length > 0 ? filtered : [entries[0]];
+  const temperature = Math.max(0.05, options?.temperature ?? 0.8);
+  const invTemp = 1 / temperature;
+
+  const weights = pool.map((e) => Math.pow(e.prior, invTemp));
+  const totalWeight = weights.reduce((acc, w) => acc + w, 0);
+  if (totalWeight <= 0) {
+    return pool[0].coord;
+  }
+
+  const rng = options?.rng ?? Math.random;
+  let target = rng() * totalWeight;
+  for (let i = 0; i < pool.length; i++) {
+    target -= weights[i];
+    if (target <= 0) {
+      return pool[i].coord;
+    }
+  }
+  return pool[pool.length - 1].coord;
 }
 
 export function toPositionEvalSummary(result: KataGoAnalyzeResult): PositionEvalSummary {

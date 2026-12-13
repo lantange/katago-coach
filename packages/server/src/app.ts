@@ -7,10 +7,12 @@ import {
   ClientMessageSchema,
   type BoardSize,
   type LocalRegion,
+  type OpponentProfile,
   type ServerMessage,
   type StoneColor
 } from '@katago-coach/shared';
 import {
+  buildKataGoAnalysisArgs,
   CoachAgent,
   CoreToolScheduler,
   createCoachToolRegistry,
@@ -18,6 +20,7 @@ import {
   GameStorage,
   GeminiClient,
   MockKataGoEngine,
+  RealKataGoEngine,
   SessionError,
   type CoachConfig,
   type KataGoEngine,
@@ -53,9 +56,34 @@ export async function createServer(options: CreateServerOptions = {}): Promise<S
   const fixturesDir = options.fixturesDir ?? options.config?.katago.fixturesDir;
 
   const storage = new GameStorage(gamesDir);
-  const katagoEngine =
-    options.katagoEngine ??
-    new MockKataGoEngine({ fixturesDir });
+  let katagoEngine: KataGoEngine;
+  let hasHumanModel = true;
+  if (options.katagoEngine) {
+    katagoEngine = options.katagoEngine;
+  } else if (options.config?.katago.mode === 'real') {
+    const { binaryPath, configPath, mainModelPath, humanModelPath } = options.config.katago;
+    if (!mainModelPath) {
+      throw new Error(
+        'KataGo mode is set to "real" but katago.mainModelPath is empty in coach.config.json'
+      );
+    }
+    if (!configPath) {
+      throw new Error(
+        'KataGo mode is set to "real" but katago.configPath is empty in coach.config.json'
+      );
+    }
+    hasHumanModel = Boolean(humanModelPath && humanModelPath.trim().length > 0);
+    katagoEngine = new RealKataGoEngine({
+      binaryPath: binaryPath || 'katago',
+      args: buildKataGoAnalysisArgs({
+        configPath,
+        mainModelPath,
+        humanModelPath
+      })
+    });
+  } else {
+    katagoEngine = new MockKataGoEngine({ fixturesDir });
+  }
 
   const llmClient: LlmClient | undefined =
     options.llmClient ??
@@ -67,7 +95,8 @@ export async function createServer(options: CreateServerOptions = {}): Promise<S
         })
       : undefined);
 
-  const session = options.session ?? new GameSessionManager({ storage, katagoEngine });
+  const session =
+    options.session ?? new GameSessionManager({ storage, katagoEngine, hasHumanModel });
   const registry = createCoachToolRegistry();
   const scheduler = new CoreToolScheduler(registry);
   const agent = new CoachAgent({
@@ -166,8 +195,12 @@ export async function createServer(options: CreateServerOptions = {}): Promise<S
             await session.newGame({
               boardSize: msg.boardSize,
               userColor: msg.userColor,
+              opponentProfile: msg.opponentProfile,
               forceDiscardUnsaved: msg.forceDiscardUnsaved
             });
+            break;
+          case 'USER_SET_OPPONENT_PROFILE':
+            session.setOpponentProfile(msg.opponentProfile);
             break;
           case 'USER_LIST_GAMES': {
             const games = await session.listSavedGames();
@@ -220,13 +253,29 @@ export async function createServer(options: CreateServerOptions = {}): Promise<S
                 await session.saveGame();
                 const boardSize = (choice.payload?.boardSize as BoardSize | undefined) ?? snapshot.boardSize;
                 const userColor = (choice.payload?.userColor as StoneColor | undefined) ?? snapshot.userColor;
-                await session.newGame({ boardSize, userColor, forceDiscardUnsaved: false });
+                const opponentProfile =
+                  (choice.payload?.opponentProfile as OpponentProfile | undefined) ??
+                  snapshot.opponentProfile;
+                await session.newGame({
+                  boardSize,
+                  userColor,
+                  opponentProfile,
+                  forceDiscardUnsaved: false
+                });
                 break;
               }
               case 'discard_and_new_game': {
                 const boardSize = (choice.payload?.boardSize as BoardSize | undefined) ?? snapshot.boardSize;
                 const userColor = (choice.payload?.userColor as StoneColor | undefined) ?? snapshot.userColor;
-                await session.newGame({ boardSize, userColor, forceDiscardUnsaved: true });
+                const opponentProfile =
+                  (choice.payload?.opponentProfile as OpponentProfile | undefined) ??
+                  snapshot.opponentProfile;
+                await session.newGame({
+                  boardSize,
+                  userColor,
+                  opponentProfile,
+                  forceDiscardUnsaved: true
+                });
                 break;
               }
             }

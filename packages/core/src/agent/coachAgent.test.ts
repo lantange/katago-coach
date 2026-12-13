@@ -215,4 +215,33 @@ describe('CoachAgent ReAct Tool-Use loop across 3 teaching scenarios', () => {
     expect(res.errorCode).toBe('ILLEGAL_MOVE');
     expect(collector.variations).toHaveLength(0);
   });
+
+  it('exports Gemini-compatible tool schemas where all enum values are strings on STRING types', () => {
+    const registry = createCoachToolRegistry();
+    const visitSchema = (schema: Record<string, unknown>, path: string) => {
+      if ('enum' in schema) {
+        expect(schema.type, `${path}.type`).toBe('STRING');
+        expect(Array.isArray(schema.enum), `${path}.enum`).toBe(true);
+        for (const item of schema.enum as unknown[]) {
+          expect(typeof item, `${path}.enum item`).toBe('string');
+        }
+      }
+      if (schema.properties && typeof schema.properties === 'object') {
+        for (const [key, prop] of Object.entries(schema.properties as Record<string, unknown>)) {
+          if (prop && typeof prop === 'object') {
+            visitSchema(prop as Record<string, unknown>, `${path}.properties.${key}`);
+          }
+        }
+      }
+      if (schema.items && typeof schema.items === 'object') {
+        visitSchema(schema.items as Record<string, unknown>, `${path}.items`);
+      }
+    };
+
+    for (const decl of registry.toGeminiFunctionDeclarations()) {
+      if (decl.parameters) {
+        visitSchema(decl.parameters as Record<string, unknown>, decl.name ?? 'unnamed');
+      }
+    }
+  });
 });

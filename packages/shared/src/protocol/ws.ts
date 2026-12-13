@@ -3,6 +3,7 @@ import {
   BoardSizeSchema,
   CoordStringSchema,
   LocalRegionSchema,
+  OpponentProfileSchema,
   SavedGameMetaSchema,
   StoneColorSchema
 } from '../types/go.js';
@@ -26,7 +27,12 @@ export const ClientMessageSchema = z.discriminatedUnion('type', [
     type: z.literal('USER_NEW_GAME'),
     boardSize: BoardSizeSchema,
     userColor: StoneColorSchema,
+    opponentProfile: OpponentProfileSchema.optional(),
     forceDiscardUnsaved: z.boolean().optional()
+  }),
+  z.object({
+    type: z.literal('USER_SET_OPPONENT_PROFILE'),
+    opponentProfile: OpponentProfileSchema
   }),
   z.object({
     type: z.literal('USER_LIST_GAMES')

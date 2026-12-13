@@ -296,4 +296,63 @@ describe('GameSessionManager: state machine, locking, undo boundaries, save/load
     expect(restored.turn).toBe(2);
     expect(restored.permissions.canPlayMove).toBe(true);
   });
+
+  it('supports dynamic mid-game opponentProfile switching, forwards humanSLProfile to KataGo, and persists on save/load', async () => {
+    const innerEngine = new MockKataGoEngine();
+    const seenRequests: Array<{ overrideSettings?: Record<string, unknown>; includePolicy?: boolean }> = [];
+    const spyingEngine = {
+      analyze: async (req: Parameters<MockKataGoEngine['analyze']>[0]) => {
+        seenRequests.push({
+          overrideSettings: req.overrideSettings,
+          includePolicy: req.includePolicy
+        });
+        return innerEngine.analyze(req);
+      },
+      close: () => innerEngine.close()
+    };
+
+    const session = new GameSessionManager({
+      storage,
+      boardSize: 9,
+      userColor: 'B',
+      katagoEngine: spyingEngine,
+      hasHumanModel: true
+    });
+
+    // Move 1: default superhuman => no humanSLProfile override
+    await session.userPlayMove('E5');
+    expect(seenRequests[0]?.overrideSettings).toBeUndefined();
+
+    // Switch mid-game to rank_10k without restarting the game!
+    const switched = session.setOpponentProfile('rank_10k');
+    expect(switched.opponentProfile).toBe('rank_10k');
+    expect(switched.turn).toBe(2);
+
+    // Move 2: now sends humanSLProfile: 'rank_10k' + includePolicy: true
+    await session.userPlayMove('D4');
+    expect(seenRequests[1]?.overrideSettings).toEqual({ humanSLProfile: 'rank_10k' });
+    expect(seenRequests[1]?.includePolicy).toBe(true);
+
+    // Save & reload preserves opponentProfile
+    const saved = await session.saveGame();
+    expect(saved.meta.opponentProfile).toBe('rank_10k');
+
+    await session.newGame({ boardSize: 9, userColor: 'B', opponentProfile: 'superhuman' });
+    expect(session.getSnapshot().opponentProfile).toBe('superhuman');
+
+    const loaded = await session.loadGame(saved.meta.gameId);
+    expect(loaded.opponentProfile).toBe('rank_10k');
+  });
+
+  it('rejects human opponent profiles when hasHumanModel is false', () => {
+    const session = new GameSessionManager({
+      storage,
+      boardSize: 9,
+      userColor: 'B',
+      hasHumanModel: false
+    });
+
+    expect(session.getSnapshot().opponentProfile).toBe('superhuman');
+    expect(() => session.setOpponentProfile('rank_5k')).toThrow(SessionError);
+  });
 });

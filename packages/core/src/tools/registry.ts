@@ -1,15 +1,12 @@
 import { EventEmitter } from 'node:events';
+import type { FunctionDeclaration, Schema } from '@google/genai';
 import type { z } from 'zod';
 import type { AgentChoice, VariationCard } from '@katago-coach/shared';
 import type { GameSessionManager } from '../game/sessionManager.js';
 import { SessionError } from '../game/sessionManager.js';
 import { KataGoEngineError, type KataGoEngine } from '../katago/types.js';
 
-export interface GeminiFunctionDeclaration {
-  name: string;
-  description: string;
-  parameters: Record<string, unknown>;
-}
+export type GeminiFunctionDeclaration = FunctionDeclaration;
 
 export interface ToolTurnCollector {
   variations: VariationCard[];
@@ -32,7 +29,7 @@ export interface ToolExecutionResult {
 export interface ToolDefinition<TArgs = any> {
   name: string;
   description: string;
-  parameters: Record<string, unknown>;
+  parameters: Schema;
   schema: z.ZodType<TArgs>;
   execute: (args: TArgs, ctx: ToolContext) => Promise<ToolExecutionResult>;
 }

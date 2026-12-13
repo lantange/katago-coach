@@ -1,4 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
+import ReactMarkdown from 'react-markdown';
+import remarkGfm from 'remark-gfm';
 import type { SessionStateSnapshot, VariationCard } from '@katago-coach/shared';
 import type { ToolStatusState } from '../store/useGameStore';
 
@@ -66,7 +68,13 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
             return (
               <div key={msg.id} className={`chat-bubble ${msg.role}`}>
                 <div className="bubble-role">{msg.role === 'user' ? '你' : '教练'}</div>
-                <div className="bubble-content">{msg.content}</div>
+                {msg.role === 'assistant' ? (
+                  <div className="bubble-content markdown-body">
+                    <ReactMarkdown remarkPlugins={[remarkGfm]}>{msg.content}</ReactMarkdown>
+                  </div>
+                ) : (
+                  <div className="bubble-content">{msg.content}</div>
+                )}
 
                 {msg.variations && msg.variations.length > 0 && (
                   <div className="variation-cards">

@@ -17,13 +17,36 @@ const host = process.env.HOST ?? config.server.host;
 
 const { app } = await createServer({ config });
 
+const shutdown = async () => {
+  try {
+    await app.close();
+  } finally {
+    process.exit(0);
+  }
+};
+process.once('SIGINT', () => {
+  void shutdown();
+});
+process.once('SIGTERM', () => {
+  void shutdown();
+});
+
 try {
   await app.listen({ port, host });
   const keyStatus = config.llm.apiKey ? 'configured' : 'NOT configured';
   const proxyStatus = config.llm.proxy ? config.llm.proxy : 'direct (no proxy)';
   console.log(`KataGo-Coach server listening on http://${host}:${port}`);
   console.log(`  Config: ${configPath}`);
-  console.log(`  KataGo: ${config.katago.mode} (fixtures: ${config.katago.fixturesDir})`);
+  if (config.katago.mode === 'real') {
+    const humanSuffix = config.katago.humanModelPath
+      ? `, humanModel: ${config.katago.humanModelPath}`
+      : '';
+    console.log(
+      `  KataGo: real (bin: ${config.katago.binaryPath}, model: ${config.katago.mainModelPath}${humanSuffix}, cfg: ${config.katago.configPath})`
+    );
+  } else {
+    console.log(`  KataGo: mock (fixtures: ${config.katago.fixturesDir})`);
+  }
   console.log(`  Gemini: ${config.llm.model} (key: ${keyStatus}, proxy: ${proxyStatus})`);
 } catch (err) {
   console.error(err);

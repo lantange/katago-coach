@@ -1,11 +1,15 @@
 import { randomUUID } from 'node:crypto';
+import { Type } from '@google/genai';
 import { z } from 'zod';
 import {
   BoardAnnotationSchema,
   BoardSizeSchema,
   CoordStringSchema,
+  getOpponentProfileLabel,
   LocalRegionSchema,
   MoveCoordSchema,
+  OPPONENT_PROFILE_OPTIONS,
+  OpponentProfileSchema,
   StoneColorSchema
 } from '@katago-coach/shared';
 import {
@@ -37,9 +41,9 @@ export function createCoachToolRegistry(): ToolRegistry {
     description:
       '调用 KataGo 评估当前盘面，返回黑棋视角胜率、目差、Top 3 推荐着法与后续变化图 PV，以及上一手（若有缓存）的分析对比。',
     parameters: {
-      type: 'OBJECT',
+      type: Type.OBJECT,
       properties: {
-        maxVisits: { type: 'INTEGER', description: '搜索访问次数，默认 200' }
+        maxVisits: { type: Type.INTEGER, description: '搜索访问次数，默认 200' }
       }
     },
     schema: z.object({
@@ -53,6 +57,7 @@ export function createCoachToolRegistry(): ToolRegistry {
           ? buildBidirectionalAllowMoves(snap.boardSize, snap.localRegion, 12)
           : undefined;
 
+      const useHumanContext = snap.opponentProfile !== 'superhuman' && snap.hasHumanModel;
       const res = await katagoEngine.analyze({
         id: `eval_${snap.gameId}_t${snap.turn}_${Date.now()}`,
         boardXSize: snap.boardSize,
@@ -61,6 +66,8 @@ export function createCoachToolRegistry(): ToolRegistry {
         komi: snap.komi,
         moves,
         maxVisits: args.maxVisits ?? 200,
+        includePolicy: useHumanContext ? true : undefined,
+        overrideSettings: useHumanContext ? { humanSLProfile: snap.opponentProfile } : undefined,
         allowMoves
       });
 
@@ -107,11 +114,11 @@ export function createCoachToolRegistry(): ToolRegistry {
     description:
       '推演学生提出的假设着法序列（例如“如果我下在 D4 会怎样？”），严格校验合法性并调用 KataGo 返回目差对比与后续 PV。',
     parameters: {
-      type: 'OBJECT',
+      type: Type.OBJECT,
       properties: {
         moves: {
-          type: 'ARRAY',
-          items: { type: 'STRING' },
+          type: Type.ARRAY,
+          items: { type: Type.STRING },
           description: '从当前轮次开始的假设着法坐标序列，例如 ["D4"] 或 ["D4", "E5"]'
         }
       },
@@ -187,19 +194,19 @@ export function createCoachToolRegistry(): ToolRegistry {
     description:
       '根据方位（top_left/top_right/bottom_left/bottom_right/center）或锚点坐标自动推导局部试炼矩形框。',
     parameters: {
-      type: 'OBJECT',
+      type: Type.OBJECT,
       properties: {
         area: {
-          type: 'STRING',
+          type: Type.STRING,
           enum: ['top_left', 'top_right', 'bottom_left', 'bottom_right', 'center'],
           description: '棋盘方位名称'
         },
         anchorCoord: {
-          type: 'STRING',
+          type: Type.STRING,
           description: '中心锚点坐标（如 R14），不传则默认围绕最后一手'
         },
         padding: {
-          type: 'INTEGER',
+          type: Type.INTEGER,
           description: '外扩路数，默认 2'
         }
       }
@@ -232,10 +239,10 @@ export function createCoachToolRegistry(): ToolRegistry {
     description:
       '替学生在当前主线落一步棋（若不指定坐标则自动用 KataGo 选最优手），缓存该手前后的分析快照，并保持左盘锁定以便学生追问原因。',
     parameters: {
-      type: 'OBJECT',
+      type: Type.OBJECT,
       properties: {
         coord: {
-          type: 'STRING',
+          type: Type.STRING,
           description: '可选指定坐标；不传则自动使用 KataGo 最优手'
         }
       }
@@ -297,15 +304,15 @@ export function createCoachToolRegistry(): ToolRegistry {
     description:
       '将 KataGo 返回的合法变化图（PV）推送为右侧可点击变化图卡片，学生在左侧棋盘只读步进观看。严禁编造非法坐标。',
     parameters: {
-      type: 'OBJECT',
+      type: Type.OBJECT,
       properties: {
-        title: { type: 'STRING', description: '变化图标题，如“正解后续变化”或“若脱先的惩罚”' },
+        title: { type: Type.STRING, description: '变化图标题，如“正解后续变化”或“若脱先的惩罚”' },
         moves: {
-          type: 'ARRAY',
-          items: { type: 'STRING' },
+          type: Type.ARRAY,
+          items: { type: Type.STRING },
           description: '从当前盘面出发的合法着法坐标数组'
         },
-        description: { type: 'STRING', description: '简短说明' }
+        description: { type: Type.STRING, description: '简短说明' }
       },
       required: ['title', 'moves']
     },
@@ -360,17 +367,17 @@ export function createCoachToolRegistry(): ToolRegistry {
     name: 'annotate_board',
     description: '在左侧棋盘指定坐标上绘制圆圈或文字标注（例如红圈标失误、绿圈标正解）。',
     parameters: {
-      type: 'OBJECT',
+      type: Type.OBJECT,
       properties: {
         annotations: {
-          type: 'ARRAY',
+          type: Type.ARRAY,
           items: {
-            type: 'OBJECT',
+            type: Type.OBJECT,
             properties: {
-              coord: { type: 'STRING' },
-              kind: { type: 'STRING', enum: ['circle', 'triangle', 'square', 'label'] },
-              color: { type: 'STRING', enum: ['red', 'green', 'blue', 'amber'] },
-              text: { type: 'STRING' }
+              coord: { type: Type.STRING },
+              kind: { type: Type.STRING, enum: ['circle', 'triangle', 'square', 'label'] },
+              color: { type: Type.STRING, enum: ['red', 'green', 'blue', 'amber'] },
+              text: { type: Type.STRING }
             },
             required: ['coord', 'kind']
           }
@@ -405,19 +412,19 @@ export function createCoachToolRegistry(): ToolRegistry {
     description:
       '管理局部试炼场：preview（在棋盘预览范围并询问确认）、request_user_select（开放鼠标拉框）、start（正式开始局部厮杀并解锁框内棋盘）、exit（退出试炼无损回实战主线）。',
     parameters: {
-      type: 'OBJECT',
+      type: Type.OBJECT,
       properties: {
         action: {
-          type: 'STRING',
+          type: Type.STRING,
           enum: ['preview', 'request_user_select', 'start', 'exit']
         },
         region: {
-          type: 'OBJECT',
+          type: Type.OBJECT,
           properties: {
-            minRow: { type: 'INTEGER' },
-            maxRow: { type: 'INTEGER' },
-            minCol: { type: 'INTEGER' },
-            maxCol: { type: 'INTEGER' }
+            minRow: { type: Type.INTEGER },
+            maxRow: { type: Type.INTEGER },
+            minCol: { type: Type.INTEGER },
+            maxCol: { type: Type.INTEGER }
           }
         }
       },
@@ -479,25 +486,31 @@ export function createCoachToolRegistry(): ToolRegistry {
   registry.register({
     name: 'game_session_action',
     description:
-      '统一执行对局级操作：undo（悔棋两手）、save（保存当前棋局与对话）、list_games（列出本地存档）、load_game（打开存档）、new_game（新开对局，若有未保存改动会返回 NEEDS_SAVE_CONFIRMATION 提示确认）。',
+      '统一执行对局级操作：undo（悔棋两手）、save（保存当前棋局与对话）、list_games（列出本地存档）、load_game（打开存档）、new_game（新开对局，若有未保存改动会返回 NEEDS_SAVE_CONFIRMATION 提示确认）、set_opponent_profile（盘中随时动态切换 AI 对手级别，如 superhuman / rank_15k / rank_5k / rank_3d / proyear_2020）。',
     parameters: {
-      type: 'OBJECT',
+      type: Type.OBJECT,
       properties: {
         action: {
-          type: 'STRING',
-          enum: ['undo', 'save', 'list_games', 'load_game', 'new_game']
+          type: Type.STRING,
+          enum: ['undo', 'save', 'list_games', 'load_game', 'new_game', 'set_opponent_profile']
         },
-        boardSize: { type: 'INTEGER', enum: [9, 13, 19] },
-        userColor: { type: 'STRING', enum: ['B', 'W'] },
-        gameId: { type: 'STRING' },
-        forceDiscardUnsaved: { type: 'BOOLEAN' }
+        boardSize: { type: Type.INTEGER, description: '棋盘路数，仅支持 9、13 或 19' },
+        userColor: { type: Type.STRING, enum: ['B', 'W'] },
+        opponentProfile: {
+          type: Type.STRING,
+          enum: OPPONENT_PROFILE_OPTIONS.map((o) => o.value),
+          description: '对手级别（superhuman 超人类，或 rank_20k..rank_9d / proyear_2020 人类段位）'
+        },
+        gameId: { type: Type.STRING },
+        forceDiscardUnsaved: { type: Type.BOOLEAN }
       },
       required: ['action']
     },
     schema: z.object({
-      action: z.enum(['undo', 'save', 'list_games', 'load_game', 'new_game']),
+      action: z.enum(['undo', 'save', 'list_games', 'load_game', 'new_game', 'set_opponent_profile']),
       boardSize: BoardSizeSchema.optional(),
       userColor: StoneColorSchema.optional(),
+      opponentProfile: OpponentProfileSchema.optional(),
       gameId: z.string().optional(),
       forceDiscardUnsaved: z.boolean().optional()
     }),
@@ -526,17 +539,43 @@ export function createCoachToolRegistry(): ToolRegistry {
         return { ok: true, data: { turn: afterUndo.turn } };
       }
 
+      if (args.action === 'set_opponent_profile') {
+        if (!args.opponentProfile) {
+          return { ok: false, errorCode: 'INVALID_ARGS', errorMessage: '缺少 opponentProfile' };
+        }
+        const next = session.setOpponentProfile(args.opponentProfile);
+        return {
+          ok: true,
+          data: {
+            opponentProfile: next.opponentProfile,
+            label: getOpponentProfileLabel(next.opponentProfile),
+            note: '已动态切换对手级别，从对手下一手开始生效'
+          }
+        };
+      }
+
       if (args.action === 'new_game') {
         const snap = session.getSnapshot();
         const boardSize = args.boardSize ?? snap.boardSize;
         const userColor = args.userColor ?? snap.userColor;
+        const opponentProfile = args.opponentProfile ?? snap.opponentProfile;
         try {
           const next = await session.newGame({
             boardSize,
             userColor,
+            opponentProfile,
             forceDiscardUnsaved: args.forceDiscardUnsaved ?? false
           });
-          return { ok: true, data: { status: 'started_new_game', gameId: next.gameId, boardSize, userColor } };
+          return {
+            ok: true,
+            data: {
+              status: 'started_new_game',
+              gameId: next.gameId,
+              boardSize,
+              userColor,
+              opponentProfile: next.opponentProfile
+            }
+          };
         } catch (err) {
           if (err instanceof SessionError && err.code === 'UNSAVED_CHANGES') {
             collector.choices = [
@@ -586,10 +625,10 @@ export function createCoachToolRegistry(): ToolRegistry {
     description:
       '结束本次教学对话并将操作控制权交还给左侧棋盘。若刚替用户落子导致轮到对手，必须指定 onPendingAiTurn（let_ai_play 或 undo_assisted_move）。',
     parameters: {
-      type: 'OBJECT',
+      type: Type.OBJECT,
       properties: {
         onPendingAiTurn: {
-          type: 'STRING',
+          type: Type.STRING,
           enum: ['let_ai_play', 'undo_assisted_move']
         }
       }

@@ -3,6 +3,7 @@ import type {
   BoardSize,
   ClientMessage,
   LocalRegion,
+  OpponentProfile,
   SavedGameMeta,
   ServerMessage,
   SessionStateSnapshot,
@@ -47,7 +48,13 @@ interface GameStore {
   pass: () => void;
   undo: () => void;
   saveGame: () => void;
-  newGame: (boardSize: BoardSize, userColor: StoneColor, forceDiscardUnsaved?: boolean) => void;
+  newGame: (
+    boardSize: BoardSize,
+    userColor: StoneColor,
+    opponentProfile?: OpponentProfile,
+    forceDiscardUnsaved?: boolean
+  ) => void;
+  setOpponentProfile: (opponentProfile: OpponentProfile) => void;
   listGames: () => void;
   loadGame: (gameId: string, forceDiscardUnsaved?: boolean) => void;
   sendChat: (text: string) => void;
@@ -188,8 +195,16 @@ export const useGameStore = create<GameStore>((set, get) => ({
     get().send({ type: 'USER_UNDO' });
   },
   saveGame: () => get().send({ type: 'USER_SAVE_GAME' }),
-  newGame: (boardSize, userColor, forceDiscardUnsaved) =>
-    get().send({ type: 'USER_NEW_GAME', boardSize, userColor, forceDiscardUnsaved }),
+  newGame: (boardSize, userColor, opponentProfile, forceDiscardUnsaved) =>
+    get().send({
+      type: 'USER_NEW_GAME',
+      boardSize,
+      userColor,
+      opponentProfile,
+      forceDiscardUnsaved
+    }),
+  setOpponentProfile: (opponentProfile) =>
+    get().send({ type: 'USER_SET_OPPONENT_PROFILE', opponentProfile }),
   listGames: () => get().send({ type: 'USER_LIST_GAMES' }),
   loadGame: (gameId, forceDiscardUnsaved) =>
     get().send({ type: 'USER_LOAD_GAME', gameId, forceDiscardUnsaved }),

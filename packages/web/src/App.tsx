@@ -1,5 +1,11 @@
 import React, { useEffect, useState } from 'react';
-import type { BoardSize, StoneColor } from '@katago-coach/shared';
+import {
+  getOpponentProfileLabel,
+  OPPONENT_PROFILE_OPTIONS,
+  type BoardSize,
+  type OpponentProfile,
+  type StoneColor
+} from '@katago-coach/shared';
 import { useGameStore } from './store/useGameStore';
 import { GoBoard } from './components/GoBoard';
 import { ChatPanel } from './components/ChatPanel';
@@ -38,6 +44,7 @@ export const App: React.FC = () => {
     undo,
     saveGame,
     newGame,
+    setOpponentProfile,
     listGames,
     loadGame,
     sendChat,
@@ -99,10 +106,20 @@ export const App: React.FC = () => {
     }
   };
 
-  const handleConfirmNewGame = (boardSize: BoardSize, userColor: StoneColor) => {
+  const handleConfirmNewGame = (
+    boardSize: BoardSize,
+    userColor: StoneColor,
+    opponentProfile: OpponentProfile
+  ) => {
     const force = modal?.type === 'new_game' ? modal.forceDiscardUnsaved : false;
-    newGame(boardSize, userColor, force);
+    newGame(boardSize, userColor, opponentProfile, force);
     setModal(null);
+  };
+
+  const handleChangeOpponentProfile = (profile: OpponentProfile) => {
+    if (profile === state.opponentProfile) return;
+    setOpponentProfile(profile);
+    showToast('info', `已切换对手级别：${getOpponentProfileLabel(profile)}（对手下一手生效）`);
   };
 
   const handleSelectSavedGame = (gameId: string) => {
@@ -128,6 +145,32 @@ export const App: React.FC = () => {
             <span className={`badge ${state.boardMode === 'local_trial' ? 'badge-trial' : ''}`}>
               {state.boardMode === 'local_trial' ? '局部试炼' : '实战对弈'}
             </span>
+            <label
+              className="opponent-select-wrap"
+              title={
+                state.hasHumanModel
+                  ? '对弈过程中可随时动态调整 AI 对手级别，无需重启引擎'
+                  : '当前未加载 Human SL 模型，仅支持超人类模式'
+              }
+            >
+              <span>对手</span>
+              <select
+                className="opponent-select"
+                value={state.opponentProfile}
+                disabled={state.controlState === 'AI_THINKING'}
+                onChange={(e) => handleChangeOpponentProfile(e.target.value as OpponentProfile)}
+              >
+                {OPPONENT_PROFILE_OPTIONS.map((opt) => (
+                  <option
+                    key={opt.value}
+                    value={opt.value}
+                    disabled={opt.value !== 'superhuman' && !state.hasHumanModel}
+                  >
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+            </label>
             <span className="badge">
               第 {state.turn} 手 · 轮到{state.nextPlayer === 'B' ? '黑方' : '白方'}
             </span>
@@ -233,6 +276,8 @@ export const App: React.FC = () => {
         <NewGameModal
           defaultBoardSize={state.boardSize}
           defaultUserColor={state.userColor}
+          defaultOpponentProfile={state.opponentProfile}
+          hasHumanModel={state.hasHumanModel}
           onConfirm={handleConfirmNewGame}
           onCancel={() => setModal(null)}
         />

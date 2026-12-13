@@ -11,7 +11,8 @@ import {
   type CapturesCount,
   type CellState,
   type GameResult,
-  type MoveRecord
+  type MoveRecord,
+  type OpponentProfile
 } from './go.js';
 
 /**
@@ -94,6 +95,8 @@ export interface SessionStateSnapshot {
   gameId: string;
   boardSize: 9 | 13 | 19;
   userColor: 'B' | 'W';
+  opponentProfile: OpponentProfile;
+  hasHumanModel: boolean;
   komi: number;
   rules: 'chinese';
   controlState: SessionControlState;

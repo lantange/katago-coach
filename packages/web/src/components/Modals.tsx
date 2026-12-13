@@ -1,5 +1,12 @@
 import React, { useState } from 'react';
-import type { BoardSize, SavedGameMeta, StoneColor } from '@katago-coach/shared';
+import {
+  getOpponentProfileLabel,
+  OPPONENT_PROFILE_OPTIONS,
+  type BoardSize,
+  type OpponentProfile,
+  type SavedGameMeta,
+  type StoneColor
+} from '@katago-coach/shared';
 
 export const UnsavedConfirmModal: React.FC<{
   actionLabel: string;
@@ -29,11 +36,21 @@ export const UnsavedConfirmModal: React.FC<{
 export const NewGameModal: React.FC<{
   defaultBoardSize: BoardSize;
   defaultUserColor: StoneColor;
-  onConfirm: (boardSize: BoardSize, userColor: StoneColor) => void;
+  defaultOpponentProfile: OpponentProfile;
+  hasHumanModel: boolean;
+  onConfirm: (boardSize: BoardSize, userColor: StoneColor, opponentProfile: OpponentProfile) => void;
   onCancel: () => void;
-}> = ({ defaultBoardSize, defaultUserColor, onConfirm, onCancel }) => {
+}> = ({
+  defaultBoardSize,
+  defaultUserColor,
+  defaultOpponentProfile,
+  hasHumanModel,
+  onConfirm,
+  onCancel
+}) => {
   const [boardSize, setBoardSize] = useState<BoardSize>(defaultBoardSize);
   const [userColor, setUserColor] = useState<StoneColor>(defaultUserColor);
+  const [opponentProfile, setOpponentProfile] = useState<OpponentProfile>(defaultOpponentProfile);
 
   return (
     <div className="modal-backdrop">
@@ -73,8 +90,30 @@ export const NewGameModal: React.FC<{
             </button>
           </div>
         </div>
+        <div className="form-group">
+          <label htmlFor="new-game-opponent-profile">对手级别（对弈中可随时动态调整）</label>
+          <select
+            id="new-game-opponent-profile"
+            className="modal-select"
+            value={opponentProfile}
+            onChange={(e) => setOpponentProfile(e.target.value as OpponentProfile)}
+          >
+            {OPPONENT_PROFILE_OPTIONS.map((opt) => (
+              <option
+                key={opt.value}
+                value={opt.value}
+                disabled={opt.value !== 'superhuman' && !hasHumanModel}
+              >
+                {opt.label}
+              </option>
+            ))}
+          </select>
+        </div>
         <div className="modal-actions">
-          <button className="btn btn-primary" onClick={() => onConfirm(boardSize, userColor)}>
+          <button
+            className="btn btn-primary"
+            onClick={() => onConfirm(boardSize, userColor, opponentProfile)}
+          >
             开始新局
           </button>
           <button className="btn" onClick={onCancel}>
@@ -107,6 +146,7 @@ export const LoadGameModal: React.FC<{
               <div>
                 <strong>
                   {g.boardSize}×{g.boardSize} · {g.userColor === 'B' ? '你执黑' : '你执白'}
+                  {g.opponentProfile ? ` · ${getOpponentProfileLabel(g.opponentProfile)}` : ''}
                 </strong>
                 <div className="game-row-meta">
                   第 {g.moveCount} 手 · {g.status === 'finished' ? `已终局 (${g.resultSummary ?? ''})` : '进行中'}

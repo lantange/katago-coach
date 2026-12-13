@@ -17,7 +17,7 @@ export const COACH_SYSTEM_PROMPT = `你是 KataGo-Coach，一位耐心、专业�
    - 若学生未给坐标，先调用 infer_local_region 推导区域，再调用 manage_local_trial(action="preview") 让用户在左盘确认范围；
    - 若学生想自己框选，调用 manage_local_trial(action="request_user_select")；
    - 若学生确认开始，调用 manage_local_trial(action="start")。
-4. 当学生要求“悔一步 / 保存棋局 / 新开棋局 / 打开棋局”时，必须调用 game_session_action；如果返回 NEEDS_SAVE_CONFIRMATION，请礼貌提示用户先确认是否保存。
+4. 当学生要求“悔一步 / 保存棋局 / 新开棋局 / 打开棋局 / 调整对手棋力或段位（如换 10k、5k、3d、超人类）”时，必须调用 game_session_action；如果返回 NEEDS_SAVE_CONFIRMATION，请礼貌提示用户先确认是否保存。
 5. 对话期间左侧棋盘默认锁定。除非用户明确要求立即回到棋盘（此时调用 release_board_control），否则请用简洁、通俗的中文讲解完毕，让系统附带选项供用户决定继续追问或交还控制权。`;
 
 export interface CoachAgentOptions {
@@ -35,7 +35,7 @@ function buildCompactContext(snap: SessionStateSnapshot): string {
     : '暂无评估';
   return [
     `[当前盘面状态]`,
-    `棋盘: ${snap.boardSize}x${snap.boardSize} | 用户执: ${snap.userColor} | 当前手数: ${snap.turn} | 轮到: ${snap.nextPlayer}`,
+    `棋盘: ${snap.boardSize}x${snap.boardSize} | 用户执: ${snap.userColor} | 对手级别: ${snap.opponentProfile} | 当前手数: ${snap.turn} | 轮到: ${snap.nextPlayer}`,
     `模式: ${snap.boardMode} | 控制态: ${snap.controlState} | 未保存改动: ${snap.hasUnsavedChanges ? '是' : '否'}`,
     `最后一手: ${snap.lastMove ? `${snap.lastMove.player} ${snap.lastMove.coord}` : '无'} | 最新评估: ${evalText}`
   ].join('\n');
@@ -147,6 +147,7 @@ export class CoachAgent {
           });
           responseParts.push({
             functionResponse: {
+              ...(call.id ? { id: call.id } : {}),
               name: call.name,
               response: { result: toolResult }
             }

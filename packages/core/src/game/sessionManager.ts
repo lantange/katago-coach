@@ -9,6 +9,7 @@ import type {
   GameResult,
   LocalRegion,
   MoveCoord,
+  OpponentProfile,
   PositionEvalSummary,
   SavedGameFile,
   SavedGameMeta,
@@ -24,9 +25,12 @@ import { gtpToPoint } from './coords.js';
 import type { GameStorage } from '../storage/gameStorage.js';
 import {
   buildBidirectionalAllowMoves,
+  regionToCoords,
   type KataGoEngine
 } from '../katago/types.js';
 import {
+  getHumanSamplingTemperature,
+  sampleHumanMoveFromPolicy,
   scoreLeadToGameResult,
   toPositionEvalSummary
 } from '../analyzer/featureExtractor.js';
@@ -74,6 +78,8 @@ export interface GameSessionManagerOptions {
   storage: GameStorage;
   boardSize?: BoardSize;
   userColor?: StoneColor;
+  opponentProfile?: OpponentProfile;
+  hasHumanModel?: boolean;
   komi?: number;
   katagoEngine?: KataGoEngine;
   aiMoveProvider?: AiMoveProvider;
@@ -83,6 +89,7 @@ export interface GameSessionManagerOptions {
 export interface NewGameOptions {
   boardSize: BoardSize;
   userColor: StoneColor;
+  opponentProfile?: OpponentProfile;
   komi?: number;
   forceDiscardUnsaved?: boolean;
 }
@@ -165,6 +172,8 @@ export class GameSessionManager extends EventEmitter {
   private createdAt: string;
   private tree: GameTree;
   private userColor: StoneColor;
+  private opponentProfile: OpponentProfile;
+  private readonly hasHumanModel: boolean;
   private komi: number;
   private controlState: SessionControlState;
   private boardMode: BoardMode = 'normal_play';
@@ -196,6 +205,10 @@ export class GameSessionManager extends EventEmitter {
 
     const boardSize = options.boardSize ?? 9;
     this.userColor = options.userColor ?? 'B';
+    this.hasHumanModel = options.hasHumanModel ?? true;
+    const requestedProfile = options.opponentProfile ?? 'superhuman';
+    this.opponentProfile =
+      requestedProfile !== 'superhuman' && !this.hasHumanModel ? 'superhuman' : requestedProfile;
     this.komi = options.komi ?? 7.5;
     this.gameId = generateGameId(boardSize);
     this.createdAt = new Date().toISOString();
@@ -258,6 +271,8 @@ export class GameSessionManager extends EventEmitter {
       gameId: this.gameId,
       boardSize: this.tree.boardSize,
       userColor: this.userColor,
+      opponentProfile: this.opponentProfile,
+      hasHumanModel: this.hasHumanModel,
       komi: this.komi,
       rules: 'chinese',
       controlState: this.controlState,
@@ -279,11 +294,30 @@ export class GameSessionManager extends EventEmitter {
     };
   }
 
+  setOpponentProfile(profile: OpponentProfile): SessionStateSnapshot {
+    if (this.controlState === 'AI_THINKING') {
+      throw new SessionError('BOARD_LOCKED', 'AI 正在落子思考中，请等这一手落完再切换对手级别');
+    }
+    if (profile !== 'superhuman' && !this.hasHumanModel) {
+      throw new SessionError(
+        'INTERNAL_ERROR',
+        '当前未加载 Human SL 人类模型，无法切换人类段位，请在 config/coach.config.json 配置 katago.humanModelPath'
+      );
+    }
+    this.opponentProfile = profile;
+    if (this.tree.turn > 0 || this.chatMessages.length > 0) {
+      this.hasUnsavedChanges = true;
+    }
+    this.emitState();
+    return this.getSnapshot();
+  }
+
   private async selectMoveViaKataGo(ctx: AiMoveContext): Promise<MoveCoord> {
     if (!this.katagoEngine) return defaultM1AiMoveProvider(ctx);
     const allowMoves = ctx.localRegion
       ? buildBidirectionalAllowMoves(ctx.boardSize, ctx.localRegion, 12)
       : undefined;
+    const useHumanSl = this.opponentProfile !== 'superhuman' && this.hasHumanModel;
 
     const result = await this.katagoEngine.analyze({
       id: `ai_${this.gameId}_t${this.tree.turn}_${Date.now()}`,
@@ -292,14 +326,34 @@ export class GameSessionManager extends EventEmitter {
       rules: 'chinese',
       komi: this.komi,
       moves: ctx.moves.map((m) => [m.player, m.coord]),
-      maxVisits: 200,
+      maxVisits: useHumanSl ? 80 : 200,
+      includePolicy: useHumanSl ? true : undefined,
+      overrideSettings: useHumanSl ? { humanSLProfile: this.opponentProfile } : undefined,
       allowMoves
     });
 
     this.evaluation = toPositionEvalSummary(result);
     const topMove = result.response.moveInfos[0]?.move;
-    if (!topMove) return 'pass';
-    return topMove.toLowerCase() === 'pass' ? 'pass' : topMove.toUpperCase();
+    if (!topMove || topMove.toLowerCase() === 'pass') return 'pass';
+
+    if (useHumanSl && result.response.humanPolicy) {
+      let legal = listLegalMoves(ctx.board, ctx.nextPlayer, ctx.prevBoardHashBeforeOpponent);
+      if (ctx.localRegion) {
+        const regionSet = new Set(regionToCoords(ctx.boardSize, ctx.localRegion));
+        legal = legal.filter((c) => regionSet.has(c));
+      }
+      const sampled = sampleHumanMoveFromPolicy(
+        ctx.boardSize,
+        result.response.humanPolicy,
+        legal,
+        { temperature: getHumanSamplingTemperature(this.opponentProfile) }
+      );
+      if (sampled) {
+        return sampled;
+      }
+    }
+
+    return topMove.toUpperCase();
   }
 
   private async scoreViaKataGo(): Promise<GameResult> {
@@ -473,6 +527,7 @@ export class GameSessionManager extends EventEmitter {
       updatedAt: now,
       boardSize: this.tree.boardSize,
       userColor: this.userColor,
+      opponentProfile: this.opponentProfile,
       komi: this.komi,
       rules: 'chinese',
       moveCount: this.tree.turn,
@@ -506,6 +561,13 @@ export class GameSessionManager extends EventEmitter {
     this.gameId = generateGameId(options.boardSize);
     this.createdAt = new Date().toISOString();
     this.userColor = options.userColor;
+    if (options.opponentProfile !== undefined) {
+      if (options.opponentProfile !== 'superhuman' && !this.hasHumanModel) {
+        this.opponentProfile = 'superhuman';
+      } else {
+        this.opponentProfile = options.opponentProfile;
+      }
+    }
     this.komi = options.komi ?? 7.5;
     this.tree = new GameTree(options.boardSize);
     this.boardMode = 'normal_play';
@@ -541,6 +603,9 @@ export class GameSessionManager extends EventEmitter {
     this.gameId = saved.meta.gameId;
     this.createdAt = saved.meta.createdAt;
     this.userColor = saved.meta.userColor;
+    const savedProfile = saved.meta.opponentProfile ?? 'superhuman';
+    this.opponentProfile =
+      savedProfile !== 'superhuman' && !this.hasHumanModel ? 'superhuman' : savedProfile;
     this.komi = saved.meta.komi;
     this.tree = GameTree.fromMoves(saved.meta.boardSize, saved.moves);
     this.chatMessages = saved.chatMessages.map((m) => ({ ...m }));

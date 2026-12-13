@@ -8,7 +8,8 @@ import {
   classifyMoveQuality,
   computeScoreDeltaForMover,
   extractDeadStones,
-  filterAndRenormalizeLocalPolicy
+  filterAndRenormalizeLocalPolicy,
+  sampleHumanMoveFromPolicy
 } from './featureExtractor.js';
 import { inferLocalRegion, isCoordInRegion } from './localRegion.js';
 
@@ -103,6 +104,28 @@ describe('FeatureExtractor verified against Golden Fixtures', () => {
 
     const sumNorm = candidates.reduce((acc, c) => acc + c.normalizedPrior, 0);
     expect(sumNorm).toBeCloseTo(1.0, 5);
+  });
+
+  it('samples legal moves from humanPolicy while strictly respecting legalCoords bounds', () => {
+    const policy = new Array<number>(82).fill(0.0001);
+    // On 9x9: E5 is row=4, col=4 => idx=40; D4 is row=5, col=3 => idx=48; A9 is idx=0
+    policy[0] = 0.7; // A9 (excluded from legalCoords below)
+    policy[40] = 0.2; // E5
+    policy[48] = 0.08; // D4
+
+    const pickedTop = sampleHumanMoveFromPolicy(9, policy, ['E5', 'D4'], {
+      temperature: 0.7,
+      rng: () => 0.01
+    });
+    expect(pickedTop).toBe('E5');
+
+    const pickedSecond = sampleHumanMoveFromPolicy(9, policy, ['E5', 'D4'], {
+      temperature: 0.7,
+      rng: () => 0.99
+    });
+    expect(pickedSecond).toBe('D4');
+
+    expect(sampleHumanMoveFromPolicy(9, policy, [])).toBeNull();
   });
 });
 
