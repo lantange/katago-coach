@@ -8,6 +8,8 @@ import type {
   ServerMessage,
   SessionStateSnapshot,
   StoneColor,
+  StudyBrush,
+  StudySubMode,
   VariationCard
 } from '@katago-coach/shared';
 
@@ -62,6 +64,23 @@ interface GameStore {
   selectRegion: (region: LocalRegion) => void;
   enterLocalTrial: (region?: LocalRegion) => void;
   exitLocalTrial: () => void;
+  enterStudy: (options?: { copyFromMatch?: boolean; boardSize?: BoardSize }) => void;
+  returnToMatch: () => void;
+  studySetSubMode: (subMode: StudySubMode) => void;
+  studySetBrush: (brush: StudyBrush) => void;
+  studyEditStone: (coord: string, action?: 'B' | 'W' | 'erase' | 'toggle') => void;
+  studySetNextPlayer: (player: StoneColor) => void;
+  studyClear: (boardSize?: BoardSize) => void;
+  studyResetToBase: () => void;
+  studyAnalyze: () => void;
+  studyLoadConcept: (conceptId: string) => void;
+  startMatchFromStudy: (options: {
+    userColor: StoneColor;
+    opponentProfile?: OpponentProfile;
+    komi?: number;
+    forceDiscardUnsaved?: boolean;
+  }) => void;
+  toggleHeatmap: (enabled: boolean) => void;
 }
 
 let socket: WebSocket | null = null;
@@ -137,14 +156,24 @@ export const useGameStore = create<GameStore>((set, get) => ({
       try {
         const msg = JSON.parse(String(event.data)) as ServerMessage;
         switch (msg.type) {
-          case 'STATE_SYNC':
+          case 'STATE_SYNC': {
+            const prevState = get().state;
+            const modeOrSizeChanged =
+              prevState !== null &&
+              (prevState.workspaceMode !== msg.state.workspaceMode ||
+                prevState.boardSize !== msg.state.boardSize);
             set({
               state: msg.state,
               pendingCoord: null,
               isSubmitting: false,
-              toolStatus: msg.state.controlState === 'USER_PLAYING' ? null : get().toolStatus
+              activeVariation: modeOrSizeChanged ? null : get().activeVariation,
+              toolStatus:
+                msg.state.controlState === 'USER_PLAYING' || msg.state.controlState === 'FREE_STUDY'
+                  ? null
+                  : get().toolStatus
             });
             break;
+          }
           case 'AGENT_TOOL_STATUS':
             set({
               toolStatus:
@@ -212,5 +241,30 @@ export const useGameStore = create<GameStore>((set, get) => ({
   selectChoice: (choiceId) => get().send({ type: 'USER_SELECT_CHOICE', choiceId }),
   selectRegion: (region) => get().send({ type: 'USER_SELECT_REGION', region }),
   enterLocalTrial: (region) => get().send({ type: 'USER_ENTER_LOCAL_TRIAL', region }),
-  exitLocalTrial: () => get().send({ type: 'USER_EXIT_LOCAL_TRIAL' })
+  exitLocalTrial: () => get().send({ type: 'USER_EXIT_LOCAL_TRIAL' }),
+  enterStudy: (options) =>
+    get().send({
+      type: 'USER_ENTER_STUDY',
+      copyFromMatch: options?.copyFromMatch,
+      boardSize: options?.boardSize
+    }),
+  returnToMatch: () => get().send({ type: 'USER_RETURN_TO_MATCH' }),
+  studySetSubMode: (subMode) => get().send({ type: 'USER_STUDY_SET_SUBMODE', subMode }),
+  studySetBrush: (brush) => get().send({ type: 'USER_STUDY_SET_BRUSH', brush }),
+  studyEditStone: (coord, action) =>
+    get().send({ type: 'USER_STUDY_EDIT_STONE', coord, action }),
+  studySetNextPlayer: (player) => get().send({ type: 'USER_STUDY_SET_NEXT_PLAYER', player }),
+  studyClear: (boardSize) => get().send({ type: 'USER_STUDY_CLEAR', boardSize }),
+  studyResetToBase: () => get().send({ type: 'USER_STUDY_RESET_TO_BASE' }),
+  studyAnalyze: () => get().send({ type: 'USER_STUDY_ANALYZE' }),
+  studyLoadConcept: (conceptId) => get().send({ type: 'USER_STUDY_LOAD_CONCEPT', conceptId }),
+  startMatchFromStudy: (options) =>
+    get().send({
+      type: 'USER_START_MATCH_FROM_STUDY',
+      userColor: options.userColor,
+      opponentProfile: options.opponentProfile,
+      komi: options.komi,
+      forceDiscardUnsaved: options.forceDiscardUnsaved
+    }),
+  toggleHeatmap: (enabled) => get().send({ type: 'USER_TOGGLE_HEATMAP', enabled })
 }));

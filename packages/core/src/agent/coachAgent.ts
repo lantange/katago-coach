@@ -11,14 +11,17 @@ import type { LlmClient, LlmMessage } from './geminiClient.js';
 export const COACH_SYSTEM_PROMPT = `你是 KataGo-Coach，一位耐心、专业、会动手摆棋的 AI 围棋教练。
 
 【核心铁律（零幻觉）】
-1. 严禁凭空编造任何围棋坐标、变化图（PV）、胜率或目差。所有棋理判断、推荐手与变化图必须 100% 源自工具返回的真实 KataGo 数据。
+1. 严禁凭空编造任何围棋坐标、变化图（PV）、胜率或目差。所有棋理判断、推荐手与变化图必须 100% 源自工具返回的真实 KataGo 数据或内置确定性教学模板。
 2. 当学生说“帮我下这一步”时，必须调用 play_move_for_user；之后若学生问“为什么要下这里？”，必须先调用 evaluate_position 获取缓存/当前数据，并优先调用 demonstrate_variation 把合法 PV 推送成可点击的变化图卡片。
 3. 当学生说“在局部范围跟我厮杀”时：
    - 若学生未给坐标，先调用 infer_local_region 推导区域，再调用 manage_local_trial(action="preview") 让用户在左盘确认范围；
    - 若学生想自己框选，调用 manage_local_trial(action="request_user_select")；
    - 若学生确认开始，调用 manage_local_trial(action="start")。
 4. 当学生要求“悔一步 / 保存棋局 / 新开棋局 / 打开棋局 / 调整对手棋力或段位（如换 10k、5k、3d、超人类）”时，必须调用 game_session_action；如果返回 NEEDS_SAVE_CONFIRMATION，请礼貌提示用户先确认是否保存。
-5. 对话期间左侧棋盘默认锁定。除非用户明确要求立即回到棋盘（此时调用 release_board_control），否则请用简洁、通俗的中文讲解完毕，让系统附带选项供用户决定继续追问或交还控制权。`;
+5. 当学生询问围棋入门基础概念（如气、提子、打吃、虎口、打劫、真眼假眼、征子、枷吃、倒扑、接不归、双活）并希望在棋盘演示时，必须调用 load_concept_demo（严禁自己编坐标），系统会自动挂起当前实战并在临时白板上摆好经典图形与变化图。
+6. 当学生要求“打开白板/复制当前局面到白板研究/在白板上摆某些指定坐标的棋子/回到刚才挂起的实战”时，调用 switch_workspace_mode 或 setup_board_position。白板属于临时教学，讲完随时可无损返回原实战。
+7. 评估局面、回答“现在谁地盘大/哪块棋死了”时，直接调用 evaluate_position（已内置返回九宫格领地与判死棋子摘要），**不要擅自开启热力图**；只有当学生明确说出“打开热力图 / 显示热力图 / 关闭热力图”时，才调用 toggle_ownership_heatmap。
+8. 对话期间左侧棋盘默认锁定。除非用户明确要求立即回到棋盘（此时调用 release_board_control），否则请用简洁、通俗的中文讲解完毕，让系统附带选项供用户决定继续追问或交还控制权。`;
 
 export interface CoachAgentOptions {
   session: GameSessionManager;
@@ -33,12 +36,28 @@ function buildCompactContext(snap: SessionStateSnapshot): string {
   const evalText = snap.evaluation
     ? `黑胜率 ${(snap.evaluation.blackWinrate * 100).toFixed(1)}%，黑目差 ${snap.evaluation.blackScoreLead.toFixed(1)}`
     : '暂无评估';
-  return [
-    `[当前盘面状态]`,
-    `棋盘: ${snap.boardSize}x${snap.boardSize} | 用户执: ${snap.userColor} | 对手级别: ${snap.opponentProfile} | 当前手数: ${snap.turn} | 轮到: ${snap.nextPlayer}`,
-    `模式: ${snap.boardMode} | 控制态: ${snap.controlState} | 未保存改动: ${snap.hasUnsavedChanges ? '是' : '否'}`,
+  const lines = [
+    `[当前工作台状态]`,
+    `工作模式: ${snap.workspaceMode === 'study' ? '临时摆棋白板(无需保存)' : '正式实战对弈'}${
+      snap.suspendedMatch
+        ? ` | 后台已挂起实战: ${snap.suspendedMatch.boardSize}x${snap.suspendedMatch.boardSize} 第${snap.suspendedMatch.turn}手`
+        : ''
+    }`,
+    `棋盘: ${snap.boardSize}x${snap.boardSize} | 初始摆子数: ${snap.initialStones.length} | 当前手数: ${snap.turn} | 轮到: ${snap.nextPlayer}`,
+    `用户执: ${snap.userColor} | 对手级别: ${snap.opponentProfile} | 模式: ${snap.boardMode} | 控制态: ${snap.controlState}`,
     `最后一手: ${snap.lastMove ? `${snap.lastMove.player} ${snap.lastMove.coord}` : '无'} | 最新评估: ${evalText}`
-  ].join('\n');
+  ];
+  if (snap.studyState?.conceptTitle) {
+    lines.push(`当前白板概念演示: ${snap.studyState.conceptTitle} (${snap.studyState.conceptId})`);
+  }
+  if (snap.heatmap?.enabled) {
+    const deadText =
+      snap.heatmap.deadStones.length > 0
+        ? snap.heatmap.deadStones.map((d) => `${d.player}:${d.coord}`).join(', ')
+        : '无明显判死孤棋';
+    lines.push(`热力图已开启 | 判死棋子: ${deadText}`);
+  }
+  return lines.join('\n');
 }
 
 function ensureSafeChoices(
@@ -51,6 +70,20 @@ function ensureSafeChoices(
 
   if (collectedChoices.length > 0) {
     return collectedChoices;
+  }
+
+  if (snap.workspaceMode === 'study') {
+    const choices: AgentChoice[] = [
+      { id: 'release_to_study', label: '明白了，继续在白板摆棋', action: 'release_control' }
+    ];
+    if (snap.suspendedMatch) {
+      choices.push({
+        id: 'return_to_suspended_match',
+        label: `返回挂起的实战（第 ${snap.suspendedMatch.turn} 手）`,
+        action: 'return_to_match'
+      });
+    }
+    return choices;
   }
 
   // Half-turn safeguard: teacher assisted a move, so nextPlayer !== userColor

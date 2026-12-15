@@ -6,7 +6,10 @@ import type {
   BoardMode,
   BoardSize,
   ChatMessage,
+  DeadStoneInfo,
   GameResult,
+  HeatmapData,
+  InitialStone,
   LocalRegion,
   MoveCoord,
   OpponentProfile,
@@ -16,11 +19,21 @@ import type {
   SessionControlState,
   SessionStateSnapshot,
   StoneColor,
+  StudyBrush,
+  StudyState,
+  StudySubMode,
+  SuspendedMatchBanner,
   UIPermissions,
-  VariationCard
+  VariationCard,
+  WorkspaceMode
 } from '@katago-coach/shared';
 import { GameTree } from './gameTree.js';
-import { listLegalMoves, opponentOf } from './rules.js';
+import {
+  boardToInitialStones,
+  listLegalMoves,
+  opponentOf,
+  validateInitialBoard
+} from './rules.js';
 import { gtpToPoint } from './coords.js';
 import type { GameStorage } from '../storage/gameStorage.js';
 import {
@@ -29,15 +42,19 @@ import {
   type KataGoEngine
 } from '../katago/types.js';
 import {
+  extractDeadStones,
   getHumanSamplingTemperature,
   sampleHumanMoveFromPolicy,
   scoreLeadToGameResult,
-  toPositionEvalSummary
+  summarizeOwnershipByZone,
+  toPositionEvalSummary,
+  type OwnershipReport
 } from '../analyzer/featureExtractor.js';
 import {
   inferLocalRegion,
   isCoordInRegion
 } from '../analyzer/localRegion.js';
+import { getConceptDemoById } from '../teaching/conceptDemos.js';
 
 export type SessionErrorCode =
   | 'BOARD_LOCKED'
@@ -59,6 +76,8 @@ export class SessionError extends Error {
 
 export interface AiMoveContext {
   boardSize: BoardSize;
+  initialStones: InitialStone[];
+  initialPlayer: StoneColor;
   moves: Array<{ player: StoneColor; coord: MoveCoord }>;
   nextPlayer: StoneColor;
   board: ReturnType<GameTree['getBoardClone']>;
@@ -81,6 +100,8 @@ export interface GameSessionManagerOptions {
   opponentProfile?: OpponentProfile;
   hasHumanModel?: boolean;
   komi?: number;
+  initialStones?: InitialStone[];
+  initialPlayer?: StoneColor;
   katagoEngine?: KataGoEngine;
   aiMoveProvider?: AiMoveProvider;
   scoreProvider?: ScoreProvider;
@@ -91,11 +112,53 @@ export interface NewGameOptions {
   userColor: StoneColor;
   opponentProfile?: OpponentProfile;
   komi?: number;
+  initialStones?: InitialStone[];
+  initialPlayer?: StoneColor;
+  forceDiscardUnsaved?: boolean;
+}
+
+export interface EnterStudyOptions {
+  copyFromMatch?: boolean;
+  boardSize?: BoardSize;
+  initialStones?: InitialStone[];
+  initialPlayer?: StoneColor;
+  komi?: number;
+  subMode?: StudySubMode;
+  annotations?: BoardAnnotation[];
+  conceptId?: string;
+  conceptTitle?: string;
+  fromAgent?: boolean;
+}
+
+export interface StartMatchFromStudyOptions {
+  userColor: StoneColor;
+  opponentProfile?: OpponentProfile;
+  komi?: number;
   forceDiscardUnsaved?: boolean;
 }
 
 export interface ReleaseControlOptions {
   onPendingAiTurn?: 'let_ai_play' | 'undo_assisted_move';
+}
+
+interface EphemeralStudyContext {
+  tree: GameTree;
+  komi: number;
+  subMode: StudySubMode;
+  brush: StudyBrush;
+  controlState: 'FREE_STUDY' | 'AGENT_CONVERSATION' | 'REGION_SELECTING';
+  annotations: BoardAnnotation[];
+  evaluation: PositionEvalSummary | null;
+  cachedTurnEvals: Map<number, PositionEvalSummary>;
+  chatMessages: ChatMessage[];
+  heatmapEnabled: boolean;
+  conceptId?: string;
+  conceptTitle?: string;
+}
+
+interface CachedHeatmapEntry {
+  ownership: number[];
+  deadStones: DeadStoneInfo[];
 }
 
 function generateGameId(boardSize: BoardSize): string {
@@ -168,6 +231,17 @@ export class GameSessionManager extends EventEmitter {
   private readonly aiMoveProvider: AiMoveProvider;
   private readonly scoreProvider: ScoreProvider;
 
+  // Scheme B dual-slot workspace: persistent match slot + ephemeral study slot
+  private workspaceMode: WorkspaceMode = 'match';
+  private studyCtx: EphemeralStudyContext | null = null;
+  private hadUnsavedBeforeLastUserChat = false;
+
+  // Heatmap state (scoped per workspace context; defaults to false)
+  private matchHeatmapEnabled = false;
+  private heatmapLoading = false;
+  private heatmapCache = new Map<string, CachedHeatmapEntry>();
+
+  // Persistent Match Slot
   private gameId: string;
   private createdAt: string;
   private tree: GameTree;
@@ -212,20 +286,87 @@ export class GameSessionManager extends EventEmitter {
     this.komi = options.komi ?? 7.5;
     this.gameId = generateGameId(boardSize);
     this.createdAt = new Date().toISOString();
-    this.tree = new GameTree(boardSize);
-    this.controlState = this.userColor === 'B' ? 'USER_PLAYING' : 'AI_THINKING';
+    this.tree = new GameTree(boardSize, {
+      initialStones: options.initialStones,
+      initialPlayer: options.initialPlayer
+    });
+    this.controlState = this.tree.nextPlayer === this.userColor ? 'USER_PLAYING' : 'AI_THINKING';
   }
 
   /**
-   * Call after constructing if userColor === 'W' so AI plays Move 1.
+   * Call after constructing if AI moves first.
    */
   async startIfAiFirst(): Promise<void> {
-    if (this.controlState === 'AI_THINKING' && this.tree.nextPlayer !== this.userColor) {
+    if (
+      this.workspaceMode === 'match' &&
+      this.controlState === 'AI_THINKING' &&
+      this.tree.nextPlayer !== this.userColor
+    ) {
       await this.triggerAiTurn();
     }
   }
 
+  private getActiveTree(): GameTree {
+    return this.workspaceMode === 'study' && this.studyCtx ? this.studyCtx.tree : this.tree;
+  }
+
+  private getActiveKomi(): number {
+    return this.workspaceMode === 'study' && this.studyCtx ? this.studyCtx.komi : this.komi;
+  }
+
+  private getHeatmapCacheKey(tree: GameTree, komi: number): string {
+    return `${tree.boardSize}:${tree.current.boardHash}:${tree.nextPlayer}:${komi}`;
+  }
+
+  private isActiveHeatmapEnabled(): boolean {
+    return this.workspaceMode === 'study' && this.studyCtx
+      ? this.studyCtx.heatmapEnabled
+      : this.matchHeatmapEnabled;
+  }
+
+  private setActiveHeatmapEnabled(enabled: boolean): void {
+    if (this.workspaceMode === 'study' && this.studyCtx) {
+      this.studyCtx.heatmapEnabled = enabled;
+    } else {
+      this.matchHeatmapEnabled = enabled;
+    }
+  }
+
+  private buildHeatmapSnapshot(): HeatmapData | null {
+    if (!this.isActiveHeatmapEnabled()) return null;
+    const activeTree = this.getActiveTree();
+    const key = this.getHeatmapCacheKey(activeTree, this.getActiveKomi());
+    const cached = this.heatmapCache.get(key);
+    return {
+      enabled: true,
+      loading: this.heatmapLoading && !cached,
+      ownership: cached ? [...cached.ownership] : [],
+      deadStones: cached ? cached.deadStones.map((d) => ({ ...d })) : []
+    };
+  }
+
   getPermissions(): UIPermissions {
+    if (this.workspaceMode === 'study' && this.studyCtx) {
+      const study = this.studyCtx;
+      let lockReason: string | undefined;
+      if (study.controlState === 'AGENT_CONVERSATION') {
+        lockReason = '老师讲解中，可继续追问或点回到白板';
+      } else if (study.controlState === 'REGION_SELECTING') {
+        lockReason = '请在棋盘上框选局部区域';
+      } else if (this.isViewingVariation) {
+        lockReason = '正在预览变化图（只读）';
+      }
+      const isFree = study.controlState === 'FREE_STUDY' && !this.isViewingVariation;
+      return {
+        canPlayMove: isFree && study.subMode === 'explore',
+        canPass: isFree && study.subMode === 'explore',
+        canUndo: isFree && study.subMode === 'explore' && study.tree.turn > 0,
+        canSelectRegion: study.controlState === 'REGION_SELECTING',
+        canEditBoard: isFree && study.subMode === 'setup',
+        lockReason
+      };
+    }
+
     const isUserTurn = this.tree.nextPlayer === this.userColor;
     let lockReason: string | undefined;
 
@@ -262,12 +403,67 @@ export class GameSessionManager extends EventEmitter {
       canPass: canPlayMove,
       canUndo: canPlayMove && hasCompletedUserTurnPair,
       canSelectRegion: this.controlState === 'REGION_SELECTING',
+      canEditBoard: false,
       lockReason
     };
   }
 
   getSnapshot(): SessionStateSnapshot {
+    if (this.workspaceMode === 'study' && this.studyCtx) {
+      const study = this.studyCtx;
+      const suspendedMatch: SuspendedMatchBanner = {
+        gameId: this.gameId,
+        boardSize: this.tree.boardSize,
+        turn: this.tree.turn,
+        hasUnsavedChanges: this.hasUnsavedChanges
+      };
+      const studyState: StudyState = {
+        subMode: study.subMode,
+        brush: study.brush,
+        conceptId: study.conceptId,
+        conceptTitle: study.conceptTitle
+      };
+      return {
+        workspaceMode: 'study',
+        suspendedMatch,
+        gameId: 'ephemeral_study',
+        boardSize: study.tree.boardSize,
+        userColor: study.tree.nextPlayer,
+        opponentProfile: this.opponentProfile,
+        hasHumanModel: this.hasHumanModel,
+        komi: study.komi,
+        rules: 'chinese',
+        controlState: study.controlState,
+        boardMode: this.isViewingVariation ? 'sandbox_variation' : 'study_whiteboard',
+        initialStones: study.tree.initialStones,
+        initialPlayer: study.tree.initialPlayer,
+        turn: study.tree.turn,
+        nextPlayer: study.tree.nextPlayer,
+        board: study.tree.getBoardClone(),
+        lastMove: study.tree.current.move ? { ...study.tree.current.move } : null,
+        koPoint: study.tree.current.koPoint,
+        captures: { ...study.tree.current.captures },
+        hasUnsavedChanges: false,
+        gameResult: null,
+        annotations: study.annotations.map((a) => ({ ...a })),
+        localRegion: null,
+        localTrialBaseTurn: null,
+        evaluation: study.evaluation
+          ? {
+              ...study.evaluation,
+              topMoves: study.evaluation.topMoves.map((m) => ({ ...m, pv: [...m.pv] }))
+            }
+          : null,
+        heatmap: this.buildHeatmapSnapshot(),
+        studyState,
+        permissions: this.getPermissions(),
+        chatMessages: study.chatMessages.map((m) => ({ ...m }))
+      };
+    }
+
     return {
+      workspaceMode: 'match',
+      suspendedMatch: null,
       gameId: this.gameId,
       boardSize: this.tree.boardSize,
       userColor: this.userColor,
@@ -277,6 +473,8 @@ export class GameSessionManager extends EventEmitter {
       rules: 'chinese',
       controlState: this.controlState,
       boardMode: this.boardMode,
+      initialStones: this.tree.initialStones,
+      initialPlayer: this.tree.initialPlayer,
       turn: this.tree.turn,
       nextPlayer: this.tree.nextPlayer,
       board: this.tree.getBoardClone(),
@@ -288,7 +486,14 @@ export class GameSessionManager extends EventEmitter {
       annotations: this.annotations.map((a) => ({ ...a })),
       localRegion: this.localRegion ? { ...this.localRegion } : null,
       localTrialBaseTurn: this.localTrialBaseTurn,
-      evaluation: this.evaluation ? { ...this.evaluation, topMoves: this.evaluation.topMoves.map((m) => ({ ...m, pv: [...m.pv] })) } : null,
+      evaluation: this.evaluation
+        ? {
+            ...this.evaluation,
+            topMoves: this.evaluation.topMoves.map((m) => ({ ...m, pv: [...m.pv] }))
+          }
+        : null,
+      heatmap: this.buildHeatmapSnapshot(),
+      studyState: null,
       permissions: this.getPermissions(),
       chatMessages: this.chatMessages.map((m) => ({ ...m }))
     };
@@ -319,20 +524,36 @@ export class GameSessionManager extends EventEmitter {
       : undefined;
     const useHumanSl = this.opponentProfile !== 'superhuman' && this.hasHumanModel;
 
+    const initialStonesTuple =
+      ctx.initialStones.length > 0
+        ? ctx.initialStones.map((s) => [s.player, s.coord] as ['B' | 'W', string])
+        : undefined;
+    const initialPlayerOpt =
+      ctx.initialStones.length > 0 || ctx.initialPlayer === 'W'
+        ? ctx.initialPlayer
+        : undefined;
+
     const result = await this.katagoEngine.analyze({
       id: `ai_${this.gameId}_t${this.tree.turn}_${Date.now()}`,
       boardXSize: ctx.boardSize,
       boardYSize: ctx.boardSize,
       rules: 'chinese',
       komi: this.komi,
+      initialStones: initialStonesTuple,
+      initialPlayer: initialPlayerOpt,
       moves: ctx.moves.map((m) => [m.player, m.coord]),
       maxVisits: useHumanSl ? 80 : 200,
       includePolicy: useHumanSl ? true : undefined,
+      includeOwnership: this.matchHeatmapEnabled ? true : undefined,
       overrideSettings: useHumanSl ? { humanSLProfile: this.opponentProfile } : undefined,
       allowMoves
     });
 
     this.evaluation = toPositionEvalSummary(result);
+    if (result.response.ownership) {
+      this.storeHeatmapOwnership(this.tree, this.komi, result.response.ownership);
+    }
+
     const topMove = result.response.moveInfos[0]?.move;
     if (!topMove || topMove.toLowerCase() === 'pass') return 'pass';
 
@@ -364,17 +585,170 @@ export class GameSessionManager extends EventEmitter {
         board: this.tree.getBoardClone()
       });
     }
+    const initStones = this.tree.initialStones;
     const result = await this.katagoEngine.analyze({
       id: `score_${this.gameId}_t${this.tree.turn}_${Date.now()}`,
       boardXSize: this.tree.boardSize,
       boardYSize: this.tree.boardSize,
       rules: 'chinese',
       komi: this.komi,
+      initialStones:
+        initStones.length > 0
+          ? initStones.map((s) => [s.player, s.coord] as ['B' | 'W', string])
+          : undefined,
+      initialPlayer:
+        initStones.length > 0 || this.tree.initialPlayer === 'W'
+          ? this.tree.initialPlayer
+          : undefined,
       moves: this.tree.moves.map((m) => [m.player, m.coord]),
-      maxVisits: 200
+      maxVisits: 200,
+      includeOwnership: this.matchHeatmapEnabled ? true : undefined
     });
     this.evaluation = toPositionEvalSummary(result);
+    if (result.response.ownership) {
+      this.storeHeatmapOwnership(this.tree, this.komi, result.response.ownership);
+    }
     return scoreLeadToGameResult(result.response.rootInfo.scoreLead);
+  }
+
+  private storeHeatmapOwnership(tree: GameTree, komi: number, ownership: number[]): CachedHeatmapEntry {
+    const board = tree.current.board;
+    const dead = extractDeadStones(board, ownership).map((d) => ({
+      coord: d.coord,
+      player: d.color,
+      ownership: d.ownership
+    }));
+    const entry: CachedHeatmapEntry = {
+      ownership: [...ownership],
+      deadStones: dead
+    };
+    this.heatmapCache.set(this.getHeatmapCacheKey(tree, komi), entry);
+    return entry;
+  }
+
+  private scheduleHeatmapRefresh(): void {
+    if (!this.isActiveHeatmapEnabled() || !this.katagoEngine) return;
+    const activeTree = this.getActiveTree();
+    const activeKomi = this.getActiveKomi();
+    const key = this.getHeatmapCacheKey(activeTree, activeKomi);
+    if (this.heatmapCache.has(key)) return;
+
+    // Validate board before calling KataGo (avoid sending 0-liberty edit states)
+    const validation = validateInitialBoard(
+      activeTree.boardSize,
+      boardToInitialStones(activeTree.current.board)
+    );
+    if (!validation.ok) return;
+
+    const myGen = this.generationId;
+    this.heatmapLoading = true;
+    this.emitState();
+
+    void this.fetchHeatmapForActiveBoard(myGen).catch(() => {
+      if (myGen === this.generationId) {
+        this.heatmapLoading = false;
+        this.emitState();
+      }
+    });
+  }
+
+  private async fetchHeatmapForActiveBoard(expectedGen: number): Promise<OwnershipReport | null> {
+    if (!this.katagoEngine) return null;
+    const activeTree = this.getActiveTree();
+    const activeKomi = this.getActiveKomi();
+    const key = this.getHeatmapCacheKey(activeTree, activeKomi);
+    const cached = this.heatmapCache.get(key);
+    if (cached) {
+      this.heatmapLoading = false;
+      return summarizeOwnershipByZone(activeTree.current.board, cached.ownership);
+    }
+
+    const validation = validateInitialBoard(
+      activeTree.boardSize,
+      boardToInitialStones(activeTree.current.board)
+    );
+    if (!validation.ok) {
+      throw new SessionError('ILLEGAL_MOVE', validation.message);
+    }
+
+    const initStones = activeTree.initialStones;
+    const result = await this.katagoEngine.analyze({
+      id: `heatmap_${this.workspaceMode}_t${activeTree.turn}_${Date.now()}`,
+      boardXSize: activeTree.boardSize,
+      boardYSize: activeTree.boardSize,
+      rules: 'chinese',
+      komi: activeKomi,
+      initialStones:
+        initStones.length > 0
+          ? initStones.map((s) => [s.player, s.coord] as ['B' | 'W', string])
+          : undefined,
+      initialPlayer:
+        initStones.length > 0 || activeTree.initialPlayer === 'W'
+          ? activeTree.initialPlayer
+          : undefined,
+      moves: activeTree.moves.map((m) => [m.player, m.coord]),
+      maxVisits: 120,
+      includeOwnership: true
+    });
+
+    if (expectedGen !== this.generationId) {
+      return null;
+    }
+
+    this.heatmapLoading = false;
+    const ownership = result.response.ownership;
+    if (!ownership || ownership.length !== activeTree.boardSize * activeTree.boardSize) {
+      this.emitState();
+      return null;
+    }
+
+    this.storeHeatmapOwnership(activeTree, activeKomi, ownership);
+    this.emitState();
+    return summarizeOwnershipByZone(activeTree.current.board, ownership);
+  }
+
+  async toggleHeatmap(
+    enabled: boolean
+  ): Promise<{ snapshot: SessionStateSnapshot; report: OwnershipReport | null }> {
+    this.setActiveHeatmapEnabled(enabled);
+    if (!enabled) {
+      this.heatmapLoading = false;
+      this.emitState();
+      return { snapshot: this.getSnapshot(), report: null };
+    }
+
+    const activeTree = this.getActiveTree();
+    const activeKomi = this.getActiveKomi();
+    const cached = this.heatmapCache.get(this.getHeatmapCacheKey(activeTree, activeKomi));
+    if (cached) {
+      this.heatmapLoading = false;
+      this.emitState();
+      return {
+        snapshot: this.getSnapshot(),
+        report: summarizeOwnershipByZone(activeTree.current.board, cached.ownership)
+      };
+    }
+
+    if (!this.katagoEngine) {
+      this.heatmapLoading = false;
+      this.emitState();
+      return { snapshot: this.getSnapshot(), report: null };
+    }
+
+    const myGen = this.generationId;
+    this.heatmapLoading = true;
+    this.emitState();
+    try {
+      const report = await this.fetchHeatmapForActiveBoard(myGen);
+      return { snapshot: this.getSnapshot(), report };
+    } catch (err) {
+      if (myGen === this.generationId) {
+        this.heatmapLoading = false;
+        this.setActiveHeatmapEnabled(false);
+        this.emitState();
+      }
+      throw err;
+    }
   }
 
   private emitState(): void {
@@ -390,6 +764,18 @@ export class GameSessionManager extends EventEmitter {
 
   async userPlayMove(coord: string): Promise<SessionStateSnapshot> {
     this.assertCanUserOperateBoard();
+
+    if (this.workspaceMode === 'study' && this.studyCtx) {
+      const outcome = this.studyCtx.tree.playMove(coord);
+      if (!outcome.ok) {
+        throw new SessionError('ILLEGAL_MOVE', outcome.message);
+      }
+      this.studyCtx.annotations = [];
+      this.studyCtx.evaluation = null;
+      this.emitState();
+      this.scheduleHeatmapRefresh();
+      return this.getSnapshot();
+    }
 
     if (
       this.boardMode === 'local_trial' &&
@@ -415,6 +801,18 @@ export class GameSessionManager extends EventEmitter {
 
   async userPass(): Promise<SessionStateSnapshot> {
     this.assertCanUserOperateBoard();
+
+    if (this.workspaceMode === 'study' && this.studyCtx) {
+      const outcome = this.studyCtx.tree.playMove('pass');
+      if (!outcome.ok) {
+        throw new SessionError('ILLEGAL_MOVE', outcome.message);
+      }
+      this.studyCtx.annotations = [];
+      this.studyCtx.evaluation = null;
+      this.emitState();
+      this.scheduleHeatmapRefresh();
+      return this.getSnapshot();
+    }
 
     const outcome = this.tree.playMove('pass');
     if (!outcome.ok) {
@@ -445,6 +843,18 @@ export class GameSessionManager extends EventEmitter {
       throw new SessionError('CANNOT_UNDO', '当前还没有可悔的己方着法');
     }
 
+    if (this.workspaceMode === 'study' && this.studyCtx) {
+      const ok = this.studyCtx.tree.rollback(1);
+      if (!ok) {
+        throw new SessionError('CANNOT_UNDO', '回退失败');
+      }
+      this.studyCtx.annotations = [];
+      this.studyCtx.evaluation = null;
+      this.emitState();
+      this.scheduleHeatmapRefresh();
+      return this.getSnapshot();
+    }
+
     const ok = this.tree.rollback(2);
     if (!ok) {
       throw new SessionError('CANNOT_UNDO', '悔棋失败');
@@ -453,6 +863,7 @@ export class GameSessionManager extends EventEmitter {
     this.annotations = [];
     this.hasUnsavedChanges = true;
     this.emitState();
+    this.scheduleHeatmapRefresh();
     return this.getSnapshot();
   }
 
@@ -470,6 +881,8 @@ export class GameSessionManager extends EventEmitter {
     try {
       aiCoord = await this.aiMoveProvider({
         boardSize: this.tree.boardSize,
+        initialStones: this.tree.initialStones,
+        initialPlayer: this.tree.initialPlayer,
         moves: this.tree.moves.map((m) => ({ player: m.player, coord: m.coord })),
         nextPlayer: aiColor,
         board: this.tree.getBoardClone(),
@@ -481,7 +894,7 @@ export class GameSessionManager extends EventEmitter {
       throw err;
     }
 
-    // Discard stale AI response if a new game or load game occurred while thinking
+    // Discard stale AI response if a new game, load game, or study switch occurred while thinking
     if (myGen !== this.generationId) {
       return;
     }
@@ -499,6 +912,7 @@ export class GameSessionManager extends EventEmitter {
 
     this.controlState = 'USER_PLAYING';
     this.emitState();
+    this.scheduleHeatmapRefresh();
   }
 
   private async finishByDoublePass(): Promise<void> {
@@ -516,7 +930,7 @@ export class GameSessionManager extends EventEmitter {
   }
 
   // =========================================================================
-  // Save / New Game / Load Game Lifecycle
+  // Save / New Game / Load Game Lifecycle (Match Slot Only)
   // =========================================================================
 
   async saveGame(): Promise<SavedGameFile> {
@@ -535,9 +949,14 @@ export class GameSessionManager extends EventEmitter {
       resultSummary: this.gameResult?.summary
     };
 
+    const initStones = this.tree.initialStones;
     const file: SavedGameFile = {
       version: 1,
       meta,
+      ...(initStones.length > 0 ? { initialStones: initStones } : {}),
+      ...(initStones.length > 0 || this.tree.initialPlayer !== 'B'
+        ? { initialPlayer: this.tree.initialPlayer }
+        : {}),
       moves: this.tree.moves,
       chatMessages: this.chatMessages
     };
@@ -558,6 +977,10 @@ export class GameSessionManager extends EventEmitter {
     }
 
     this.generationId++;
+    this.workspaceMode = 'match';
+    this.studyCtx = null;
+    this.matchHeatmapEnabled = false;
+    this.heatmapLoading = false;
     this.gameId = generateGameId(options.boardSize);
     this.createdAt = new Date().toISOString();
     this.userColor = options.userColor;
@@ -569,7 +992,10 @@ export class GameSessionManager extends EventEmitter {
       }
     }
     this.komi = options.komi ?? 7.5;
-    this.tree = new GameTree(options.boardSize);
+    this.tree = new GameTree(options.boardSize, {
+      initialStones: options.initialStones,
+      initialPlayer: options.initialPlayer
+    });
     this.boardMode = 'normal_play';
     this.isViewingVariation = false;
     this.gameResult = null;
@@ -580,11 +1006,13 @@ export class GameSessionManager extends EventEmitter {
     this.cachedTurnEvals.clear();
     this.chatMessages = [];
     this.hasUnsavedChanges = false;
-    this.controlState = this.userColor === 'B' ? 'USER_PLAYING' : 'AI_THINKING';
+    this.controlState = this.tree.nextPlayer === this.userColor ? 'USER_PLAYING' : 'AI_THINKING';
     this.emitState();
 
     if (this.controlState === 'AI_THINKING') {
       await this.triggerAiTurn();
+    } else {
+      this.scheduleHeatmapRefresh();
     }
     return this.getSnapshot();
   }
@@ -600,6 +1028,10 @@ export class GameSessionManager extends EventEmitter {
     }
 
     this.generationId++;
+    this.workspaceMode = 'match';
+    this.studyCtx = null;
+    this.matchHeatmapEnabled = false;
+    this.heatmapLoading = false;
     this.gameId = saved.meta.gameId;
     this.createdAt = saved.meta.createdAt;
     this.userColor = saved.meta.userColor;
@@ -607,7 +1039,10 @@ export class GameSessionManager extends EventEmitter {
     this.opponentProfile =
       savedProfile !== 'superhuman' && !this.hasHumanModel ? 'superhuman' : savedProfile;
     this.komi = saved.meta.komi;
-    this.tree = GameTree.fromMoves(saved.meta.boardSize, saved.moves);
+    this.tree = GameTree.fromMoves(saved.meta.boardSize, saved.moves, {
+      initialStones: saved.initialStones,
+      initialPlayer: saved.initialPlayer
+    });
     this.chatMessages = saved.chatMessages.map((m) => ({ ...m }));
     this.boardMode = 'normal_play';
     this.isViewingVariation = false;
@@ -626,6 +1061,7 @@ export class GameSessionManager extends EventEmitter {
       };
       this.controlState = 'GAME_OVER';
       this.emitState();
+      this.scheduleHeatmapRefresh();
       return this.getSnapshot();
     }
 
@@ -633,6 +1069,7 @@ export class GameSessionManager extends EventEmitter {
     if (this.tree.nextPlayer === this.userColor) {
       this.controlState = 'USER_PLAYING';
       this.emitState();
+      this.scheduleHeatmapRefresh();
     } else {
       this.controlState = 'AI_THINKING';
       this.emitState();
@@ -642,21 +1079,384 @@ export class GameSessionManager extends EventEmitter {
   }
 
   // =========================================================================
+  // Scheme B: Ephemeral Study Whiteboard & Suspended Match Lifecycle
+  // =========================================================================
+
+  enterStudyMode(options: EnterStudyOptions = {}): SessionStateSnapshot {
+    if (this.workspaceMode === 'match' && this.controlState === 'AI_THINKING') {
+      throw new SessionError('BOARD_LOCKED', 'AI 正在落子思考中，请稍候再切到白板');
+    }
+
+    this.generationId++;
+    this.isViewingVariation = false;
+
+    const carriedMessages: ChatMessage[] = [];
+    if (this.workspaceMode === 'match') {
+      // If triggered by Agent tool during match chat, migrate the latest user prompt
+      // to ephemeral study chat so the suspended match chat stays completely clean.
+      if (options.fromAgent && this.controlState === 'AGENT_CONVERSATION') {
+        const last = this.chatMessages[this.chatMessages.length - 1];
+        if (last && last.role === 'user') {
+          carriedMessages.push(this.chatMessages.pop()!);
+          this.hasUnsavedChanges = this.hadUnsavedBeforeLastUserChat;
+        }
+      }
+      // Freeze suspended match in a clean resting state
+      if (this.gameResult !== null) {
+        this.controlState = 'GAME_OVER';
+      } else if (this.tree.nextPlayer === this.userColor) {
+        this.controlState = 'USER_PLAYING';
+      }
+    } else if (this.studyCtx && options.fromAgent) {
+      carriedMessages.push(...this.studyCtx.chatMessages);
+    }
+
+    const boardSize: BoardSize = options.copyFromMatch
+      ? this.tree.boardSize
+      : (options.boardSize ?? this.studyCtx?.tree.boardSize ?? this.tree.boardSize);
+
+    const initialStones: InitialStone[] = options.copyFromMatch
+      ? boardToInitialStones(this.tree.current.board)
+      : (options.initialStones ?? []);
+
+    const initialPlayer: StoneColor = options.copyFromMatch
+      ? this.tree.nextPlayer
+      : (options.initialPlayer ?? 'B');
+
+    const komi = options.copyFromMatch ? this.komi : (options.komi ?? 7.5);
+    const subMode: StudySubMode =
+      options.subMode ?? (options.copyFromMatch || initialStones.length > 0 ? 'explore' : 'setup');
+
+    const allowZero = !options.initialStones || options.initialStones.length === 0;
+    let studyTree: GameTree;
+    try {
+      studyTree = new GameTree(boardSize, {
+        initialStones,
+        initialPlayer,
+        allowZeroLibertySetup: allowZero
+      });
+    } catch (err) {
+      throw new SessionError(
+        'ILLEGAL_MOVE',
+        err instanceof Error ? err.message : '初始摆子局面不合法'
+      );
+    }
+
+    this.studyCtx = {
+      tree: studyTree,
+      komi,
+      subMode,
+      brush: 'B',
+      controlState: options.fromAgent ? 'AGENT_CONVERSATION' : 'FREE_STUDY',
+      annotations: (options.annotations ?? []).map((a) => ({ ...a })),
+      evaluation: null,
+      cachedTurnEvals: new Map(),
+      chatMessages: carriedMessages,
+      heatmapEnabled: false,
+      conceptId: options.conceptId,
+      conceptTitle: options.conceptTitle
+    };
+    this.workspaceMode = 'study';
+    this.emitState();
+    this.scheduleHeatmapRefresh();
+    return this.getSnapshot();
+  }
+
+  returnToMatch(): SessionStateSnapshot {
+    if (this.workspaceMode === 'match') {
+      return this.getSnapshot();
+    }
+    this.generationId++;
+    this.studyCtx = null;
+    this.workspaceMode = 'match';
+    this.isViewingVariation = false;
+    this.emitState();
+    this.scheduleHeatmapRefresh();
+    return this.getSnapshot();
+  }
+
+  private assertInStudy(requireFree = true): EphemeralStudyContext {
+    if (this.workspaceMode !== 'study' || !this.studyCtx) {
+      throw new SessionError('BOARD_LOCKED', '当前未处于摆棋白板模式');
+    }
+    if (requireFree && this.studyCtx.controlState !== 'FREE_STUDY') {
+      throw new SessionError('BOARD_LOCKED', '老师讲解中，请先点击回到白板后再编辑');
+    }
+    return this.studyCtx;
+  }
+
+  studySetSubMode(subMode: StudySubMode): SessionStateSnapshot {
+    const study = this.assertInStudy(true);
+    if (subMode === study.subMode) return this.getSnapshot();
+
+    if (subMode === 'explore') {
+      const stones = boardToInitialStones(study.tree.current.board);
+      const validated = validateInitialBoard(study.tree.boardSize, stones);
+      if (!validated.ok) {
+        throw new SessionError('ILLEGAL_MOVE', validated.message);
+      }
+    } else if (subMode === 'setup' && study.tree.turn > 0) {
+      // Freeze explored moves into editable base stones
+      const stones = boardToInitialStones(study.tree.current.board);
+      study.tree = new GameTree(study.tree.boardSize, {
+        initialStones: stones,
+        initialPlayer: study.tree.nextPlayer,
+        allowZeroLibertySetup: true
+      });
+      study.cachedTurnEvals.clear();
+    }
+
+    study.subMode = subMode;
+    this.emitState();
+    return this.getSnapshot();
+  }
+
+  studySetBrush(brush: StudyBrush): SessionStateSnapshot {
+    const study = this.assertInStudy(true);
+    if (study.subMode !== 'setup' && study.tree.turn > 0) {
+      const stones = boardToInitialStones(study.tree.current.board);
+      study.tree = new GameTree(study.tree.boardSize, {
+        initialStones: stones,
+        initialPlayer: study.tree.nextPlayer,
+        allowZeroLibertySetup: true
+      });
+      study.cachedTurnEvals.clear();
+    }
+    study.subMode = 'setup';
+    study.brush = brush;
+    this.emitState();
+    return this.getSnapshot();
+  }
+
+  studyEditStone(
+    coord: string,
+    action?: 'B' | 'W' | 'erase' | 'toggle'
+  ): SessionStateSnapshot {
+    const study = this.assertInStudy(true);
+    const upper = coord.toUpperCase();
+    const pt = gtpToPoint(upper, study.tree.boardSize);
+    if (!pt) {
+      throw new SessionError('ILLEGAL_MOVE', `无效坐标：${coord}`);
+    }
+
+    const board = study.tree.getBoardClone();
+    const existing = board[pt.row][pt.col];
+    const mode = action ?? study.brush;
+
+    if (mode === 'erase') {
+      board[pt.row][pt.col] = null;
+    } else if (mode === 'toggle') {
+      if (study.brush === 'erase') {
+        board[pt.row][pt.col] = null;
+      } else {
+        board[pt.row][pt.col] = existing === study.brush ? null : study.brush;
+      }
+    } else {
+      // Explicit 'B' or 'W': clicking same color toggles off for smooth whiteboard editing
+      board[pt.row][pt.col] = existing === mode ? null : mode;
+    }
+
+    const nextStones = boardToInitialStones(board);
+    study.tree = new GameTree(study.tree.boardSize, {
+      initialStones: nextStones,
+      initialPlayer: study.tree.nextPlayer,
+      allowZeroLibertySetup: true
+    });
+    study.subMode = 'setup';
+    study.annotations = [];
+    study.evaluation = null;
+    study.cachedTurnEvals.clear();
+    study.conceptId = undefined;
+    study.conceptTitle = undefined;
+    this.emitState();
+    this.scheduleHeatmapRefresh();
+    return this.getSnapshot();
+  }
+
+  studySetNextPlayer(player: StoneColor): SessionStateSnapshot {
+    const study = this.assertInStudy(true);
+    study.tree.setNextPlayer(player);
+    study.evaluation = null;
+    this.emitState();
+    this.scheduleHeatmapRefresh();
+    return this.getSnapshot();
+  }
+
+  studyClear(boardSize?: BoardSize): SessionStateSnapshot {
+    const study = this.assertInStudy(true);
+    const size = boardSize ?? study.tree.boardSize;
+    study.tree = new GameTree(size, { allowZeroLibertySetup: true });
+    study.subMode = 'setup';
+    study.annotations = [];
+    study.evaluation = null;
+    study.cachedTurnEvals.clear();
+    study.conceptId = undefined;
+    study.conceptTitle = undefined;
+    this.emitState();
+    this.scheduleHeatmapRefresh();
+    return this.getSnapshot();
+  }
+
+  studyResetToBase(): SessionStateSnapshot {
+    const study = this.assertInStudy(true);
+    study.tree.resetToBase();
+    study.annotations = [];
+    study.evaluation = null;
+    this.emitState();
+    this.scheduleHeatmapRefresh();
+    return this.getSnapshot();
+  }
+
+  studySetupPosition(options: {
+    boardSize?: BoardSize;
+    initialStones: InitialStone[];
+    initialPlayer?: StoneColor;
+    komi?: number;
+    annotations?: BoardAnnotation[];
+    subMode?: StudySubMode;
+    conceptId?: string;
+    conceptTitle?: string;
+    fromAgent?: boolean;
+  }): SessionStateSnapshot {
+    const boardSize = options.boardSize ?? this.getActiveTree().boardSize;
+    const validated = validateInitialBoard(boardSize, options.initialStones);
+    if (!validated.ok) {
+      throw new SessionError('ILLEGAL_MOVE', validated.message);
+    }
+
+    return this.enterStudyMode({
+      boardSize,
+      initialStones: validated.normalizedStones,
+      initialPlayer: options.initialPlayer ?? 'B',
+      komi: options.komi ?? 7.5,
+      annotations: options.annotations,
+      subMode: options.subMode ?? 'explore',
+      conceptId: options.conceptId,
+      conceptTitle: options.conceptTitle,
+      fromAgent: options.fromAgent
+    });
+  }
+
+  studyLoadConcept(conceptId: string, fromAgent = false): {
+    snapshot: SessionStateSnapshot;
+    concept: NonNullable<ReturnType<typeof getConceptDemoById>>;
+  } {
+    const concept = getConceptDemoById(conceptId);
+    if (!concept) {
+      throw new SessionError('NOT_FOUND', `未找到基础概念模板：${conceptId}`);
+    }
+
+    const snapshot = this.studySetupPosition({
+      boardSize: concept.boardSize,
+      initialStones: concept.initialStones,
+      initialPlayer: concept.initialPlayer,
+      komi: 0,
+      annotations: concept.annotations,
+      subMode: 'explore',
+      conceptId: concept.id,
+      conceptTitle: concept.title,
+      fromAgent
+    });
+    return { snapshot, concept };
+  }
+
+  async studyAnalyzePosition(): Promise<SessionStateSnapshot> {
+    const study = this.assertInStudy(false);
+    if (!this.katagoEngine) {
+      throw new SessionError('INTERNAL_ERROR', '当前未配置 KataGo 分析引擎');
+    }
+
+    const stones = boardToInitialStones(study.tree.current.board);
+    const validated = validateInitialBoard(study.tree.boardSize, stones);
+    if (!validated.ok) {
+      throw new SessionError('ILLEGAL_MOVE', validated.message);
+    }
+
+    const initStones = study.tree.initialStones;
+    const result = await this.katagoEngine.analyze({
+      id: `study_eval_t${study.tree.turn}_${Date.now()}`,
+      boardXSize: study.tree.boardSize,
+      boardYSize: study.tree.boardSize,
+      rules: 'chinese',
+      komi: study.komi,
+      initialStones:
+        initStones.length > 0
+          ? initStones.map((s) => [s.player, s.coord] as ['B' | 'W', string])
+          : undefined,
+      initialPlayer:
+        initStones.length > 0 || study.tree.initialPlayer === 'W'
+          ? study.tree.initialPlayer
+          : undefined,
+      moves: study.tree.moves.map((m) => [m.player, m.coord]),
+      maxVisits: 200,
+      includeOwnership: study.heatmapEnabled ? true : undefined
+    });
+
+    const summary = toPositionEvalSummary(result);
+    study.evaluation = summary;
+    study.cachedTurnEvals.set(study.tree.turn, summary);
+    if (result.response.ownership) {
+      this.storeHeatmapOwnership(study.tree, study.komi, result.response.ownership);
+    }
+    this.emitState();
+    return this.getSnapshot();
+  }
+
+  async startMatchFromStudy(options: StartMatchFromStudyOptions): Promise<SessionStateSnapshot> {
+    const study = this.assertInStudy(false);
+    const stones = boardToInitialStones(study.tree.current.board);
+    const validated = validateInitialBoard(study.tree.boardSize, stones);
+    if (!validated.ok) {
+      throw new SessionError('ILLEGAL_MOVE', validated.message);
+    }
+
+    if (this.hasUnsavedChanges && !options.forceDiscardUnsaved) {
+      throw new SessionError(
+        'UNSAVED_CHANGES',
+        '后台挂起的原实战对局有未保存改动，请先选择是否保存'
+      );
+    }
+
+    const boardSize = study.tree.boardSize;
+    const initialPlayer = study.tree.nextPlayer;
+    const komi = options.komi ?? study.komi;
+
+    return this.newGame({
+      boardSize,
+      userColor: options.userColor,
+      opponentProfile: options.opponentProfile,
+      komi,
+      initialStones: validated.normalizedStones,
+      initialPlayer,
+      forceDiscardUnsaved: true
+    });
+  }
+
+  // =========================================================================
   // Agent Conversation Locking & Safe Control Release (Single-Control-Ownership)
   // =========================================================================
 
   enterAgentConversation(userText: string): ChatMessage {
-    if (this.controlState === 'AI_THINKING') {
+    if (this.workspaceMode === 'match' && this.controlState === 'AI_THINKING') {
       throw new SessionError('BOARD_LOCKED', 'AI 正在落子思考中，请稍候再提问');
     }
 
-    this.controlState = 'AGENT_CONVERSATION';
     const msg: ChatMessage = {
       id: randomUUID(),
       role: 'user',
       content: userText,
       timestamp: new Date().toISOString()
     };
+
+    if (this.workspaceMode === 'study' && this.studyCtx) {
+      this.studyCtx.controlState = 'AGENT_CONVERSATION';
+      this.studyCtx.chatMessages.push(msg);
+      this.emitState();
+      return msg;
+    }
+
+    this.hadUnsavedBeforeLastUserChat = this.hasUnsavedChanges;
+    this.controlState = 'AGENT_CONVERSATION';
     this.chatMessages.push(msg);
     this.hasUnsavedChanges = true;
     this.emitState();
@@ -675,6 +1475,13 @@ export class GameSessionManager extends EventEmitter {
       choices: extras?.choices,
       variations: extras?.variations
     };
+
+    if (this.workspaceMode === 'study' && this.studyCtx) {
+      this.studyCtx.chatMessages.push(msg);
+      this.emitState();
+      return msg;
+    }
+
     this.chatMessages.push(msg);
     this.hasUnsavedChanges = true;
     // Stay strictly in AGENT_CONVERSATION until explicit releaseBoardControl
@@ -687,6 +1494,9 @@ export class GameSessionManager extends EventEmitter {
    * so the user can inspect the move and ask "why?" before letting AI opponent respond.
    */
   assistPlayMoveForUser(coord: string): SessionStateSnapshot {
+    if (this.workspaceMode === 'study') {
+      throw new SessionError('BOARD_LOCKED', '白板模式不支持代走对局，请使用自由试下或摆子工具');
+    }
     if (this.controlState !== 'AGENT_CONVERSATION') {
       throw new SessionError('BOARD_LOCKED', '仅在老师对话态下允许代走');
     }
@@ -704,6 +1514,14 @@ export class GameSessionManager extends EventEmitter {
   }
 
   enterRegionSelecting(): void {
+    if (this.workspaceMode === 'study' && this.studyCtx) {
+      if (this.studyCtx.controlState !== 'AGENT_CONVERSATION') {
+        throw new SessionError('BOARD_LOCKED', '仅在老师对话态下允许进入区域框选');
+      }
+      this.studyCtx.controlState = 'REGION_SELECTING';
+      this.emitState();
+      return;
+    }
     if (this.controlState !== 'AGENT_CONVERSATION') {
       throw new SessionError('BOARD_LOCKED', '仅在老师对话态下允许进入区域框选');
     }
@@ -721,7 +1539,12 @@ export class GameSessionManager extends EventEmitter {
   }
 
   setAnnotations(annotations: BoardAnnotation[]): void {
-    this.annotations = annotations.map((a) => ({ ...a }));
+    const cloned = annotations.map((a) => ({ ...a }));
+    if (this.workspaceMode === 'study' && this.studyCtx) {
+      this.studyCtx.annotations = cloned;
+    } else {
+      this.annotations = cloned;
+    }
     this.emitState();
   }
 
@@ -731,25 +1554,43 @@ export class GameSessionManager extends EventEmitter {
   }
 
   getMovesHistory() {
-    return this.tree.moves;
+    return this.getActiveTree().moves;
+  }
+
+  getInitialStones(): InitialStone[] {
+    return this.getActiveTree().initialStones;
+  }
+
+  getInitialPlayer(): StoneColor {
+    return this.getActiveTree().initialPlayer;
   }
 
   getPrevBoardHashBeforeOpponent(): string | null {
-    return this.tree.getPrevBoardHashBeforeOpponent();
+    return this.getActiveTree().getPrevBoardHashBeforeOpponent();
   }
 
   cacheTurnEvaluation(turn: number, evalSummary: PositionEvalSummary): void {
+    if (this.workspaceMode === 'study' && this.studyCtx) {
+      this.studyCtx.cachedTurnEvals.set(turn, evalSummary);
+      this.studyCtx.evaluation = evalSummary;
+      return;
+    }
     this.cachedTurnEvals.set(turn, evalSummary);
     this.evaluation = evalSummary;
   }
 
   getCachedTurnEvaluation(turn: number): PositionEvalSummary | null {
+    if (this.workspaceMode === 'study' && this.studyCtx) {
+      return this.studyCtx.cachedTurnEvals.get(turn) ?? null;
+    }
     return this.cachedTurnEvals.get(turn) ?? null;
   }
 
   setViewingVariation(viewing: boolean): void {
     this.isViewingVariation = viewing;
-    this.boardMode = viewing ? 'sandbox_variation' : this.localRegion ? 'local_trial' : 'normal_play';
+    if (this.workspaceMode === 'match') {
+      this.boardMode = viewing ? 'sandbox_variation' : this.localRegion ? 'local_trial' : 'normal_play';
+    }
     this.emitState();
   }
 
@@ -758,6 +1599,9 @@ export class GameSessionManager extends EventEmitter {
    * Preserves mainline turn in `localTrialBaseTurn` so exiting restores mainline losslessly.
    */
   enterLocalTrial(region?: LocalRegion): SessionStateSnapshot {
+    if (this.workspaceMode !== 'match') {
+      throw new SessionError('BOARD_LOCKED', '局部试炼仅在实战对弈模式下可用');
+    }
     if (this.controlState === 'AI_THINKING' || this.gameResult !== null) {
       throw new SessionError('BOARD_LOCKED', '当前状态无法进入局部试炼');
     }
@@ -790,7 +1634,7 @@ export class GameSessionManager extends EventEmitter {
    * Exit local trial sandbox and restore the exact mainline position before entering.
    */
   exitLocalTrial(): SessionStateSnapshot {
-    if (this.boardMode !== 'local_trial' || this.localTrialBaseTurn === null) {
+    if (this.workspaceMode !== 'match' || this.boardMode !== 'local_trial' || this.localTrialBaseTurn === null) {
       return this.getSnapshot();
     }
 
@@ -807,14 +1651,21 @@ export class GameSessionManager extends EventEmitter {
     this.annotations = [];
     this.controlState = 'USER_PLAYING';
     this.emitState();
+    this.scheduleHeatmapRefresh();
     return this.getSnapshot();
   }
 
   /**
-   * Explicit, integrity-checked exit from AGENT_CONVERSATION back to USER_PLAYING (or GAME_OVER).
-   * Prevents releasing control while the board is in an invalid half-turn (nextPlayer !== userColor).
+   * Explicit, integrity-checked exit from AGENT_CONVERSATION back to USER_PLAYING / FREE_STUDY / GAME_OVER.
+   * Prevents releasing control in match mode while the board is in an invalid half-turn.
    */
   async releaseBoardControl(options?: ReleaseControlOptions): Promise<SessionStateSnapshot> {
+    if (this.workspaceMode === 'study' && this.studyCtx) {
+      this.studyCtx.controlState = 'FREE_STUDY';
+      this.emitState();
+      return this.getSnapshot();
+    }
+
     if (this.gameResult !== null) {
       this.controlState = 'GAME_OVER';
       this.emitState();
@@ -827,6 +1678,7 @@ export class GameSessionManager extends EventEmitter {
         this.annotations = [];
         this.controlState = 'USER_PLAYING';
         this.emitState();
+        this.scheduleHeatmapRefresh();
         return this.getSnapshot();
       }
       if (options?.onPendingAiTurn === 'let_ai_play') {

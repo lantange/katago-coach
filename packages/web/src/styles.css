@@ -651,3 +651,126 @@ body {
   font-size: 12px;
   color: #6b7280;
 }
+
+/* M2.1: Workspace mode switcher, suspended match banner, study toolbar & heatmap */
+.mode-switcher {
+  display: inline-flex;
+  background: #e5e7eb;
+  padding: 2px;
+  border-radius: 999px;
+  gap: 2px;
+}
+
+.mode-tab {
+  border: none;
+  background: transparent;
+  color: #374151;
+  padding: 4px 12px;
+  border-radius: 999px;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.mode-tab.active {
+  background: #1f2937;
+  color: #fff;
+  cursor: default;
+}
+
+.mode-tab:disabled:not(.active) {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.badge-concept {
+  background: #ecfeff;
+  color: #155e75;
+  border: 1px solid #67e8f9;
+}
+
+.btn-active {
+  background: #eff6ff;
+  border-color: #2563eb;
+  color: #1d4ed8;
+  font-weight: 600;
+}
+
+.suspended-match-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  background: #eff6ff;
+  border: 1px solid #93c5fd;
+  color: #1e3a8a;
+  padding: 7px 14px;
+  border-radius: 8px;
+  font-size: 13px;
+}
+
+.study-toolbar {
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.toolbar-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 6px;
+  background: #e5e7eb;
+  border-radius: 8px;
+}
+
+.heatmap-legend {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  font-size: 12px;
+  color: #374151;
+  background: #fff;
+  border: 1px solid #e5e7eb;
+  padding: 4px 12px;
+  border-radius: 999px;
+}
+
+.legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.legend-swatch {
+  display: inline-block;
+  width: 11px;
+  height: 11px;
+  border-radius: 2px;
+  border: 1px solid #9ca3af;
+}
+
+.legend-swatch.black {
+  background: rgba(17, 24, 39, 0.72);
+}
+
+.legend-swatch.white {
+  background: rgba(248, 250, 252, 0.9);
+}
+
+.legend-dead {
+  color: #ef4444;
+  font-weight: 700;
+}
+
+.chat-mode-tag {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: #eff6ff;
+  border: 1px solid #93c5fd;
+  color: #1d4ed8;
+  font-size: 11px;
+  font-weight: 600;
+  vertical-align: middle;
+}

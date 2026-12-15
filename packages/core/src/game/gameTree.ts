@@ -2,6 +2,7 @@ import type {
   BoardSize,
   CapturesCount,
   CellState,
+  InitialStone,
   MoveCoord,
   MoveRecord,
   StoneColor
@@ -12,8 +13,15 @@ import {
   createEmptyBoard,
   opponentOf,
   tryApplyMove,
+  validateInitialBoard,
   type IllegalMoveReason
 } from './rules.js';
+
+export interface GameTreeInitialOptions {
+  initialStones?: InitialStone[];
+  initialPlayer?: StoneColor;
+  allowZeroLibertySetup?: boolean;
+}
 
 export interface GameTreeNode {
   turn: number;
@@ -30,27 +38,56 @@ export type PlayMoveOutcome =
   | { ok: false; reason: IllegalMoveReason; message: string };
 
 /**
- * Deterministic mainline GameTree with full per-turn snapshots
- * for O(1) lossless undo and exact ko/capture restoration.
+ * Deterministic mainline GameTree with optional static `initialStones` + `initialPlayer`
+ * and full per-turn snapshots for O(1) lossless undo and exact ko/capture restoration.
  */
 export class GameTree {
   readonly boardSize: BoardSize;
+  private _initialStones: InitialStone[];
+  private _initialPlayer: StoneColor;
   private nodes: GameTreeNode[];
 
-  constructor(boardSize: BoardSize) {
+  constructor(boardSize: BoardSize, options?: GameTreeInitialOptions) {
     this.boardSize = boardSize;
-    const empty = createEmptyBoard(boardSize);
+    this._initialPlayer = options?.initialPlayer ?? 'B';
+
+    let startBoard: CellState[][];
+    let startHash: string;
+    if (options?.initialStones && options.initialStones.length > 0) {
+      const validated = validateInitialBoard(boardSize, options.initialStones, {
+        allowZeroLiberty: options.allowZeroLibertySetup
+      });
+      if (!validated.ok) {
+        throw new Error(validated.message);
+      }
+      startBoard = validated.board;
+      startHash = validated.boardHash;
+      this._initialStones = validated.normalizedStones;
+    } else {
+      startBoard = createEmptyBoard(boardSize);
+      startHash = boardToHash(startBoard);
+      this._initialStones = [];
+    }
+
     this.nodes = [
       {
         turn: 0,
-        board: empty,
-        boardHash: boardToHash(empty),
-        nextPlayer: 'B',
+        board: startBoard,
+        boardHash: startHash,
+        nextPlayer: this._initialPlayer,
         captures: { B: 0, W: 0 },
         koPoint: null,
         move: null
       }
     ];
+  }
+
+  get initialStones(): InitialStone[] {
+    return this._initialStones.map((s) => ({ ...s }));
+  }
+
+  get initialPlayer(): StoneColor {
+    return this._initialPlayer;
   }
 
   get current(): GameTreeNode {
@@ -63,6 +100,13 @@ export class GameTree {
 
   get nextPlayer(): StoneColor {
     return this.current.nextPlayer;
+  }
+
+  setNextPlayer(player: StoneColor): void {
+    this.current.nextPlayer = player;
+    if (this.turn === 0) {
+      this._initialPlayer = player;
+    }
   }
 
   get moves(): MoveRecord[] {
@@ -131,6 +175,12 @@ export class GameTree {
     return true;
   }
 
+  resetToBase(): void {
+    if (this.nodes.length > 1) {
+      this.nodes.splice(1);
+    }
+  }
+
   isDoublePass(): boolean {
     if (this.nodes.length < 3) return false;
     const last = this.nodes[this.nodes.length - 1].move;
@@ -138,8 +188,12 @@ export class GameTree {
     return last?.coord === 'pass' && prev?.coord === 'pass';
   }
 
-  static fromMoves(boardSize: BoardSize, moves: MoveRecord[]): GameTree {
-    const tree = new GameTree(boardSize);
+  static fromMoves(
+    boardSize: BoardSize,
+    moves: MoveRecord[],
+    initialOptions?: GameTreeInitialOptions
+  ): GameTree {
+    const tree = new GameTree(boardSize, initialOptions);
     for (const m of moves) {
       if (m.player !== tree.nextPlayer) {
         throw new Error(

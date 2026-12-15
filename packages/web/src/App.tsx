@@ -10,17 +10,22 @@ import { useGameStore } from './store/useGameStore';
 import { GoBoard } from './components/GoBoard';
 import { ChatPanel } from './components/ChatPanel';
 import {
+  ConceptDemoModal,
   LoadGameModal,
   NewGameModal,
   PassConfirmModal,
-  UnsavedConfirmModal
+  StartMatchFromStudyModal,
+  UnsavedConfirmModal,
+  type ConceptItem
 } from './components/Modals';
 
 type ModalFlow =
   | null
-  | { type: 'unsaved'; next: 'new_game' | 'open_game' }
+  | { type: 'unsaved'; next: 'new_game' | 'open_game' | 'start_from_study' }
   | { type: 'new_game'; forceDiscardUnsaved: boolean }
   | { type: 'open_game'; forceDiscardUnsaved: boolean }
+  | { type: 'start_from_study'; forceDiscardUnsaved: boolean }
+  | { type: 'concepts' }
   | { type: 'pass_confirm' };
 
 export const App: React.FC = () => {
@@ -51,14 +56,42 @@ export const App: React.FC = () => {
     selectChoice,
     selectRegion,
     enterLocalTrial,
-    exitLocalTrial
+    exitLocalTrial,
+    enterStudy,
+    returnToMatch,
+    studySetSubMode,
+    studySetBrush,
+    studyEditStone,
+    studySetNextPlayer,
+    studyClear,
+    studyResetToBase,
+    studyAnalyze,
+    studyLoadConcept,
+    startMatchFromStudy,
+    toggleHeatmap
   } = useGameStore();
 
   const [modal, setModal] = useState<ModalFlow>(null);
+  const [concepts, setConcepts] = useState<ConceptItem[]>([]);
 
   useEffect(() => {
     connect();
   }, [connect]);
+
+  const loadConceptsList = async () => {
+    if (concepts.length === 0) {
+      try {
+        const res = await fetch('/api/concepts');
+        if (res.ok) {
+          const data = (await res.json()) as { concepts: ConceptItem[] };
+          setConcepts(data.concepts ?? []);
+        }
+      } catch {
+        // Ignore network fetch error; modal shows fallback message if empty
+      }
+    }
+    setModal({ type: 'concepts' });
+  };
 
   if (!state) {
     return (
@@ -67,6 +100,9 @@ export const App: React.FC = () => {
       </div>
     );
   }
+
+  const isStudyMode = state.workspaceMode === 'study';
+  const heatmapEnabled = Boolean(state.heatmap?.enabled);
 
   const handleClickNewGame = () => {
     if (state.hasUnsavedChanges) {
@@ -85,8 +121,16 @@ export const App: React.FC = () => {
     }
   };
 
+  const handleClickStartMatchFromStudy = () => {
+    if (state.suspendedMatch?.hasUnsavedChanges) {
+      setModal({ type: 'unsaved', next: 'start_from_study' });
+    } else {
+      setModal({ type: 'start_from_study', forceDiscardUnsaved: false });
+    }
+  };
+
   const handleClickPass = () => {
-    if (state.lastMove?.coord === 'pass') {
+    if (!isStudyMode && state.lastMove?.coord === 'pass') {
       setModal({ type: 'pass_confirm' });
     } else {
       pass();
@@ -116,6 +160,16 @@ export const App: React.FC = () => {
     setModal(null);
   };
 
+  const handleConfirmStartFromStudy = (
+    userColor: StoneColor,
+    opponentProfile: OpponentProfile,
+    komi: number
+  ) => {
+    const force = modal?.type === 'start_from_study' ? modal.forceDiscardUnsaved : false;
+    startMatchFromStudy({ userColor, opponentProfile, komi, forceDiscardUnsaved: force });
+    setModal(null);
+  };
+
   const handleChangeOpponentProfile = (profile: OpponentProfile) => {
     if (profile === state.opponentProfile) return;
     setOpponentProfile(profile);
@@ -137,46 +191,92 @@ export const App: React.FC = () => {
       )}
 
       <main className="board-pane">
+        {/* Top workspace mode switcher + status bar */}
         <header className="top-bar">
           <div className="status-badges">
+            <div className="mode-switcher" role="tablist" aria-label="工作台模式">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={!isStudyMode}
+                className={`mode-tab ${!isStudyMode ? 'active' : ''}`}
+                disabled={!isStudyMode || state.controlState === 'AI_THINKING'}
+                onClick={returnToMatch}
+              >
+                实战对弈
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={isStudyMode}
+                className={`mode-tab ${isStudyMode ? 'active' : ''}`}
+                disabled={isStudyMode || state.controlState === 'AI_THINKING'}
+                onClick={() => enterStudy({ copyFromMatch: false })}
+              >
+                摆棋白板
+              </button>
+            </div>
+
             <span className="badge badge-size">
               {state.boardSize}×{state.boardSize}
             </span>
-            <span className={`badge ${state.boardMode === 'local_trial' ? 'badge-trial' : ''}`}>
-              {state.boardMode === 'local_trial' ? '局部试炼' : '实战对弈'}
-            </span>
-            <label
-              className="opponent-select-wrap"
-              title={
-                state.hasHumanModel
-                  ? '对弈过程中可随时动态调整 AI 对手级别，无需重启引擎'
-                  : '当前未加载 Human SL 模型，仅支持超人类模式'
-              }
-            >
-              <span>对手</span>
-              <select
-                className="opponent-select"
-                value={state.opponentProfile}
-                disabled={state.controlState === 'AI_THINKING'}
-                onChange={(e) => handleChangeOpponentProfile(e.target.value as OpponentProfile)}
-              >
-                {OPPONENT_PROFILE_OPTIONS.map((opt) => (
-                  <option
-                    key={opt.value}
-                    value={opt.value}
-                    disabled={opt.value !== 'superhuman' && !state.hasHumanModel}
+
+            {!isStudyMode && (
+              <>
+                <span
+                  className={`badge ${state.boardMode === 'local_trial' ? 'badge-trial' : ''}`}
+                >
+                  {state.boardMode === 'local_trial' ? '局部试炼' : '正式对弈'}
+                </span>
+                <label
+                  className="opponent-select-wrap"
+                  title={
+                    state.hasHumanModel
+                      ? '对弈过程中可随时动态调整 AI 对手级别，无需重启引擎'
+                      : '当前未加载 Human SL 模型，仅支持超人类模式'
+                  }
+                >
+                  <span>对手</span>
+                  <select
+                    className="opponent-select"
+                    value={state.opponentProfile}
+                    disabled={state.controlState === 'AI_THINKING'}
+                    onChange={(e) =>
+                      handleChangeOpponentProfile(e.target.value as OpponentProfile)
+                    }
                   >
-                    {opt.label}
-                  </option>
-                ))}
-              </select>
-            </label>
+                    {OPPONENT_PROFILE_OPTIONS.map((opt) => (
+                      <option
+                        key={opt.value}
+                        value={opt.value}
+                        disabled={opt.value !== 'superhuman' && !state.hasHumanModel}
+                      >
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              </>
+            )}
+
+            {isStudyMode && state.studyState?.conceptTitle && (
+              <span className="badge badge-concept">
+                演示：{state.studyState.conceptTitle}
+              </span>
+            )}
+
             <span className="badge">
-              第 {state.turn} 手 · 轮到{state.nextPlayer === 'B' ? '黑方' : '白方'}
+              {isStudyMode && state.studyState?.subMode === 'setup'
+                ? `摆子编辑 · ${state.nextPlayer === 'B' ? '黑先' : '白先'}`
+                : `第 ${state.turn} 手 · 轮到${state.nextPlayer === 'B' ? '黑方' : '白方'}`}
             </span>
-            <span className="badge">
-              黑提 {state.captures.B} / 白提 {state.captures.W}
-            </span>
+
+            {!isStudyMode && (
+              <span className="badge">
+                黑提 {state.captures.B} / 白提 {state.captures.W}
+              </span>
+            )}
+
             {state.evaluation && (
               <span className="badge badge-eval">
                 黑胜率 {(state.evaluation.blackWinrate * 100).toFixed(1)}% ·{' '}
@@ -185,23 +285,75 @@ export const App: React.FC = () => {
                   : `白 +${Math.abs(state.evaluation.blackScoreLead).toFixed(1)}`}
               </span>
             )}
-            {state.hasUnsavedChanges && <span className="badge badge-dirty">未保存</span>}
+
+            {!isStudyMode && state.hasUnsavedChanges && (
+              <span className="badge badge-dirty">未保存</span>
+            )}
           </div>
 
           <div className="top-actions">
-            <button className="btn" onClick={saveGame}>
-              保存
+            <button
+              className={`btn ${heatmapEnabled ? 'btn-active' : ''}`}
+              onClick={() => toggleHeatmap(!heatmapEnabled)}
+              title="开启/关闭 KataGo 领地与死子热力图"
+            >
+              {heatmapEnabled ? '关闭热力图' : '领地热力图'}
             </button>
-            <button className="btn" onClick={handleClickOpenGame}>
-              打开棋局
-            </button>
-            <button className="btn btn-primary" onClick={handleClickNewGame}>
-              重新开局
-            </button>
+
+            {!isStudyMode ? (
+              <>
+                <button
+                  className="btn"
+                  disabled={state.controlState === 'AI_THINKING'}
+                  onClick={() => enterStudy({ copyFromMatch: true })}
+                  title="把当前实战局面拷贝到临时白板自由拆解，原实战后台挂起不受影响"
+                >
+                  复制到白板
+                </button>
+                <button className="btn" onClick={saveGame}>
+                  保存
+                </button>
+                <button className="btn" onClick={handleClickOpenGame}>
+                  打开棋局
+                </button>
+                <button className="btn btn-primary" onClick={handleClickNewGame}>
+                  重新开局
+                </button>
+              </>
+            ) : (
+              <>
+                <button className="btn" onClick={loadConceptsList}>
+                  基础概念演示
+                </button>
+                <button className="btn" onClick={studyAnalyze}>
+                  KataGo 分析
+                </button>
+                <button className="btn btn-primary" onClick={handleClickStartMatchFromStudy}>
+                  从当前局面开战
+                </button>
+              </>
+            )}
           </div>
         </header>
 
-        {state.gameResult && (
+        {/* Scheme B suspended match banner in ephemeral study mode */}
+        {isStudyMode && state.suspendedMatch && (
+          <div className="suspended-match-banner" role="status">
+            <span>
+              📋 当前为<strong>临时摆棋白板</strong>（无需保存） · 后台已挂起{' '}
+              <strong>
+                {state.suspendedMatch.boardSize}×{state.suspendedMatch.boardSize} 实战第{' '}
+                {state.suspendedMatch.turn} 手
+              </strong>
+              {state.suspendedMatch.hasUnsavedChanges ? '（未保存）' : ''}
+            </span>
+            <button className="btn btn-primary btn-xs" onClick={returnToMatch}>
+              ← 返回实战
+            </button>
+          </div>
+        )}
+
+        {!isStudyMode && state.gameResult && (
           <div className="game-over-banner">
             <strong>对局结束：</strong>
             {state.gameResult.summary}
@@ -216,6 +368,7 @@ export const App: React.FC = () => {
             activeVariation={activeVariation}
             onPendingChange={setPendingCoord}
             onConfirmMove={playMove}
+            onStudyEditStone={(coord) => studyEditStone(coord)}
             onSelectRegion={selectRegion}
             onStepVariation={stepVariation}
             onCloseVariation={closeVariation}
@@ -223,36 +376,141 @@ export const App: React.FC = () => {
           />
         </div>
 
-        <footer className="bottom-bar">
-          <button
-            className="btn"
-            disabled={!state.permissions.canUndo || isSubmitting}
-            onClick={undo}
-            title={state.permissions.canUndo ? '悔棋（回退两手）' : '当前不可悔棋'}
-          >
-            悔棋
-          </button>
-          <button
-            className="btn"
-            disabled={!state.permissions.canPass || isSubmitting}
-            onClick={handleClickPass}
-          >
-            停着 (Pass)
-          </button>
-          {state.boardMode === 'local_trial' ? (
-            <button className="btn btn-primary" onClick={exitLocalTrial}>
-              退出试炼，回到实战
-            </button>
-          ) : (
+        {/* Bottom action bar (mode-aware) */}
+        {!isStudyMode ? (
+          <footer className="bottom-bar">
             <button
               className="btn"
-              disabled={!state.permissions.canPlayMove || isSubmitting}
-              onClick={() => enterLocalTrial()}
+              disabled={!state.permissions.canUndo || isSubmitting}
+              onClick={undo}
+              title={state.permissions.canUndo ? '悔棋（回退两手）' : '当前不可悔棋'}
             >
-              局部试炼
+              悔棋
             </button>
-          )}
-        </footer>
+            <button
+              className="btn"
+              disabled={!state.permissions.canPass || isSubmitting}
+              onClick={handleClickPass}
+            >
+              停着 (Pass)
+            </button>
+            {state.boardMode === 'local_trial' ? (
+              <button className="btn btn-primary" onClick={exitLocalTrial}>
+                退出试炼，回到实战
+              </button>
+            ) : (
+              <button
+                className="btn"
+                disabled={!state.permissions.canPlayMove || isSubmitting}
+                onClick={() => enterLocalTrial()}
+              >
+                局部试炼
+              </button>
+            )}
+          </footer>
+        ) : (
+          <footer className="bottom-bar study-toolbar">
+            <div className="toolbar-group">
+              <button
+                className={`btn btn-xs ${state.studyState?.subMode === 'setup' ? 'btn-active' : ''}`}
+                disabled={state.controlState !== 'FREE_STUDY'}
+                onClick={() => studySetSubMode('setup')}
+              >
+                摆子编辑
+              </button>
+              <button
+                className={`btn btn-xs ${state.studyState?.subMode === 'explore' ? 'btn-active' : ''}`}
+                disabled={state.controlState !== 'FREE_STUDY'}
+                onClick={() => studySetSubMode('explore')}
+              >
+                自由试下
+              </button>
+            </div>
+
+            {state.studyState?.subMode === 'setup' ? (
+              <>
+                <div className="toolbar-group">
+                  <button
+                    className={`btn btn-xs ${state.studyState.brush === 'B' ? 'btn-active' : ''}`}
+                    disabled={state.controlState !== 'FREE_STUDY'}
+                    onClick={() => studySetBrush('B')}
+                  >
+                    ● 摆黑
+                  </button>
+                  <button
+                    className={`btn btn-xs ${state.studyState.brush === 'W' ? 'btn-active' : ''}`}
+                    disabled={state.controlState !== 'FREE_STUDY'}
+                    onClick={() => studySetBrush('W')}
+                  >
+                    ○ 摆白
+                  </button>
+                  <button
+                    className={`btn btn-xs ${state.studyState.brush === 'erase' ? 'btn-active' : ''}`}
+                    disabled={state.controlState !== 'FREE_STUDY'}
+                    onClick={() => studySetBrush('erase')}
+                  >
+                    擦除
+                  </button>
+                </div>
+
+                <div className="toolbar-group">
+                  {([9, 13, 19] as BoardSize[]).map((sz) => (
+                    <button
+                      key={sz}
+                      className={`btn btn-xs ${state.boardSize === sz ? 'btn-active' : ''}`}
+                      disabled={state.controlState !== 'FREE_STUDY'}
+                      onClick={() => studyClear(sz)}
+                    >
+                      {sz}路
+                    </button>
+                  ))}
+                  <button
+                    className="btn btn-xs"
+                    disabled={state.controlState !== 'FREE_STUDY'}
+                    onClick={() => studyClear()}
+                  >
+                    清空
+                  </button>
+                </div>
+              </>
+            ) : (
+              <div className="toolbar-group">
+                <button
+                  className="btn btn-xs"
+                  disabled={!state.permissions.canUndo || isSubmitting}
+                  onClick={undo}
+                >
+                  退回一手
+                </button>
+                <button
+                  className="btn btn-xs"
+                  disabled={!state.permissions.canPass || isSubmitting}
+                  onClick={handleClickPass}
+                >
+                  停着
+                </button>
+                <button
+                  className="btn btn-xs"
+                  disabled={state.controlState !== 'FREE_STUDY' || state.turn === 0}
+                  onClick={studyResetToBase}
+                >
+                  回到基准盘面
+                </button>
+              </div>
+            )}
+
+            <div className="toolbar-group">
+              <button
+                className="btn btn-xs"
+                disabled={state.controlState !== 'FREE_STUDY'}
+                onClick={() => studySetNextPlayer(state.nextPlayer === 'B' ? 'W' : 'B')}
+                title="切换当前轮到谁落子"
+              >
+                当前：{state.nextPlayer === 'B' ? '黑先' : '白先'} ⇄
+              </button>
+            </div>
+          </footer>
+        )}
       </main>
 
       <ChatPanel
@@ -265,7 +523,13 @@ export const App: React.FC = () => {
 
       {modal?.type === 'unsaved' && (
         <UnsavedConfirmModal
-          actionLabel={modal.next === 'new_game' ? '重新开局' : '打开现有棋局'}
+          actionLabel={
+            modal.next === 'new_game'
+              ? '重新开局'
+              : modal.next === 'open_game'
+                ? '打开现有棋局'
+                : '从当前白板局面开启新实战'
+          }
           onSaveAndContinue={handleUnsavedSave}
           onDiscardAndContinue={handleUnsavedDiscard}
           onCancel={() => setModal(null)}
@@ -280,6 +544,28 @@ export const App: React.FC = () => {
           hasHumanModel={state.hasHumanModel}
           onConfirm={handleConfirmNewGame}
           onCancel={() => setModal(null)}
+        />
+      )}
+
+      {modal?.type === 'start_from_study' && (
+        <StartMatchFromStudyModal
+          boardSize={state.boardSize}
+          nextPlayer={state.nextPlayer}
+          defaultOpponentProfile={state.opponentProfile}
+          hasHumanModel={state.hasHumanModel}
+          onConfirm={handleConfirmStartFromStudy}
+          onCancel={() => setModal(null)}
+        />
+      )}
+
+      {modal?.type === 'concepts' && (
+        <ConceptDemoModal
+          concepts={concepts}
+          onSelect={(conceptId) => {
+            studyLoadConcept(conceptId);
+            setModal(null);
+          }}
+          onClose={() => setModal(null)}
         />
       )}
 

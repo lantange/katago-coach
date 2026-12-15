@@ -193,6 +193,26 @@ export class MockKataGoEngine implements KataGoEngine {
           overrideSettings: req.overrideSettings as Record<string, unknown> | undefined
         });
         this.replayIndex.set(key, pair.response);
+        // Also index a profile-agnostic fallback key when fixture specifies a humanSLProfile
+        // (only if no explicit superhuman fixture already occupies that key and response is not an error)
+        if (
+          req.overrideSettings &&
+          typeof (req.overrideSettings as Record<string, unknown>).humanSLProfile === 'string' &&
+          !isKataGoErrorResponse(pair.response)
+        ) {
+          const noProfileKey = makeReplayKey({
+            boardXSize: req.boardXSize,
+            boardYSize: req.boardYSize,
+            initialStones: req.initialStones as Array<[string, string]> | undefined,
+            initialPlayer: req.initialPlayer as string | undefined,
+            moves: req.moves as Array<[string, string]> | undefined,
+            allowMoves: req.allowMoves as KataGoAllowMoveSpec[] | undefined,
+            overrideSettings: undefined
+          });
+          if (!this.replayIndex.has(noProfileKey)) {
+            this.replayIndex.set(noProfileKey, pair.response);
+          }
+        }
       }
     }
 
@@ -351,12 +371,27 @@ export class MockKataGoEngine implements KataGoEngine {
     };
 
     if (req.includeOwnership) {
+      // Influence diffusion fallback so empty territory near stones renders smoothly offline
       const ownership = new Array<number>(boardSize * boardSize).fill(0);
+      const stones: Array<{ row: number; col: number; sign: number }> = [];
       for (let r = 0; r < boardSize; r++) {
         for (let c = 0; c < boardSize; c++) {
           const cell = board[r][c];
-          ownership[pointToFlatIndex({ row: r, col: c }, boardSize)] =
-            cell === 'B' ? 0.65 : cell === 'W' ? -0.65 : 0;
+          if (cell === 'B') stones.push({ row: r, col: c, sign: 1 });
+          else if (cell === 'W') stones.push({ row: r, col: c, sign: -1 });
+        }
+      }
+      for (let r = 0; r < boardSize; r++) {
+        for (let c = 0; c < boardSize; c++) {
+          let influence = 0;
+          for (const s of stones) {
+            const dist = Math.abs(r - s.row) + Math.abs(c - s.col);
+            if (dist <= 3) {
+              influence += s.sign / (dist + 1);
+            }
+          }
+          const clamped = Math.max(-0.95, Math.min(0.95, Math.tanh(influence * 0.9)));
+          ownership[pointToFlatIndex({ row: r, col: c }, boardSize)] = Number(clamped.toFixed(4));
         }
       }
       response.ownership = ownership;

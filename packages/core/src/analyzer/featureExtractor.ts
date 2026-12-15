@@ -21,6 +21,19 @@ export interface DeadStoneEntry {
   ownership: number;
 }
 
+export interface OwnershipZoneSummary {
+  zone: string;
+  meanOwnership: number; // Black perspective [-1, +1]
+  owner: 'B' | 'W' | 'neutral';
+}
+
+export interface OwnershipReport {
+  zones: OwnershipZoneSummary[];
+  deadStones: DeadStoneEntry[];
+  blackTerritoryCount: number;
+  whiteTerritoryCount: number;
+}
+
 export interface LocalPolicyCandidate {
   coord: string;
   rawPrior: number;
@@ -90,6 +103,67 @@ export function extractDeadStones(
     }
   }
   return dead;
+}
+
+const ZONE_NAMES = [
+  ['左上角', '上边', '右上角'],
+  ['左边', '中腹', '右边'],
+  ['左下角', '下边', '右下角']
+] as const;
+
+/**
+ * Aggregate full-board ownership (Black perspective [-1, +1]) into a compact
+ * 9-zone territory summary + dead stones list suitable for LLM Agent context.
+ */
+export function summarizeOwnershipByZone(
+  board: CellState[][],
+  ownership: number[],
+  deadThreshold = 0.8
+): OwnershipReport {
+  const boardSize = board.length as BoardSize;
+  if (ownership.length !== boardSize * boardSize) {
+    throw new Error(
+      `Ownership length mismatch: expected ${boardSize * boardSize}, got ${ownership.length}`
+    );
+  }
+
+  const deadStones = extractDeadStones(board, ownership, deadThreshold);
+  const sums = Array.from({ length: 3 }, () => [0, 0, 0]);
+  const counts = Array.from({ length: 3 }, () => [0, 0, 0]);
+  let blackTerritoryCount = 0;
+  let whiteTerritoryCount = 0;
+
+  for (let row = 0; row < boardSize; row++) {
+    const zr = Math.min(2, Math.floor((row * 3) / boardSize));
+    for (let col = 0; col < boardSize; col++) {
+      const zc = Math.min(2, Math.floor((col * 3) / boardSize));
+      const v = ownership[pointToFlatIndex({ row, col }, boardSize)];
+      sums[zr][zc] += v;
+      counts[zr][zc] += 1;
+      if (v >= 0.4) blackTerritoryCount++;
+      else if (v <= -0.4) whiteTerritoryCount++;
+    }
+  }
+
+  const zones: OwnershipZoneSummary[] = [];
+  for (let zr = 0; zr < 3; zr++) {
+    for (let zc = 0; zc < 3; zc++) {
+      const mean = counts[zr][zc] > 0 ? sums[zr][zc] / counts[zr][zc] : 0;
+      const rounded = Number(mean.toFixed(2));
+      zones.push({
+        zone: ZONE_NAMES[zr][zc],
+        meanOwnership: rounded,
+        owner: rounded >= 0.25 ? 'B' : rounded <= -0.25 ? 'W' : 'neutral'
+      });
+    }
+  }
+
+  return {
+    zones,
+    deadStones,
+    blackTerritoryCount,
+    whiteTerritoryCount
+  };
 }
 
 /**

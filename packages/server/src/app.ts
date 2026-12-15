@@ -19,6 +19,7 @@ import {
   GameSessionManager,
   GameStorage,
   GeminiClient,
+  listConceptDemos,
   MockKataGoEngine,
   RealKataGoEngine,
   SessionError,
@@ -138,6 +139,7 @@ export async function createServer(options: CreateServerOptions = {}): Promise<S
   });
 
   app.get('/api/health', async () => ({ ok: true }));
+  app.get('/api/concepts', async () => ({ concepts: listConceptDemos() }));
 
   app.get('/ws', { websocket: true }, (socket) => {
     clients.add(socket);
@@ -278,6 +280,34 @@ export async function createServer(options: CreateServerOptions = {}): Promise<S
                 });
                 break;
               }
+              case 'return_to_match':
+                session.returnToMatch();
+                break;
+              case 'save_and_start_from_study': {
+                await session.saveGame();
+                const userColor = (choice.payload?.userColor as StoneColor | undefined) ?? 'B';
+                const opponentProfile = choice.payload?.opponentProfile as OpponentProfile | undefined;
+                const komi = choice.payload?.komi as number | undefined;
+                await session.startMatchFromStudy({
+                  userColor,
+                  opponentProfile,
+                  komi,
+                  forceDiscardUnsaved: false
+                });
+                break;
+              }
+              case 'discard_and_start_from_study': {
+                const userColor = (choice.payload?.userColor as StoneColor | undefined) ?? 'B';
+                const opponentProfile = choice.payload?.opponentProfile as OpponentProfile | undefined;
+                const komi = choice.payload?.komi as number | undefined;
+                await session.startMatchFromStudy({
+                  userColor,
+                  opponentProfile,
+                  komi,
+                  forceDiscardUnsaved: true
+                });
+                break;
+              }
             }
             break;
           }
@@ -312,6 +342,50 @@ export async function createServer(options: CreateServerOptions = {}): Promise<S
             break;
           case 'USER_EXIT_LOCAL_TRIAL':
             session.exitLocalTrial();
+            break;
+          case 'USER_ENTER_STUDY':
+            session.enterStudyMode({
+              copyFromMatch: msg.copyFromMatch,
+              boardSize: msg.boardSize
+            });
+            break;
+          case 'USER_RETURN_TO_MATCH':
+            session.returnToMatch();
+            break;
+          case 'USER_STUDY_SET_SUBMODE':
+            session.studySetSubMode(msg.subMode);
+            break;
+          case 'USER_STUDY_SET_BRUSH':
+            session.studySetBrush(msg.brush);
+            break;
+          case 'USER_STUDY_EDIT_STONE':
+            session.studyEditStone(msg.coord, msg.action);
+            break;
+          case 'USER_STUDY_SET_NEXT_PLAYER':
+            session.studySetNextPlayer(msg.player);
+            break;
+          case 'USER_STUDY_CLEAR':
+            session.studyClear(msg.boardSize);
+            break;
+          case 'USER_STUDY_RESET_TO_BASE':
+            session.studyResetToBase();
+            break;
+          case 'USER_STUDY_ANALYZE':
+            await session.studyAnalyzePosition();
+            break;
+          case 'USER_STUDY_LOAD_CONCEPT':
+            session.studyLoadConcept(msg.conceptId, false);
+            break;
+          case 'USER_START_MATCH_FROM_STUDY':
+            await session.startMatchFromStudy({
+              userColor: msg.userColor,
+              opponentProfile: msg.opponentProfile,
+              komi: msg.komi,
+              forceDiscardUnsaved: msg.forceDiscardUnsaved
+            });
+            break;
+          case 'USER_TOGGLE_HEATMAP':
+            await session.toggleHeatmap(msg.enabled);
             break;
         }
       } catch (err: unknown) {

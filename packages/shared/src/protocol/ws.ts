@@ -7,7 +7,11 @@ import {
   SavedGameMetaSchema,
   StoneColorSchema
 } from '../types/go.js';
-import type { SessionStateSnapshot } from '../types/session.js';
+import {
+  StudyBrushSchema,
+  StudySubModeSchema,
+  type SessionStateSnapshot
+} from '../types/session.js';
 
 export const ClientMessageSchema = z.discriminatedUnion('type', [
   z.object({
@@ -60,6 +64,57 @@ export const ClientMessageSchema = z.discriminatedUnion('type', [
   }),
   z.object({
     type: z.literal('USER_EXIT_LOCAL_TRIAL')
+  }),
+  // M2.1: Scheme B study whiteboard & ownership heatmap
+  z.object({
+    type: z.literal('USER_ENTER_STUDY'),
+    copyFromMatch: z.boolean().optional(),
+    boardSize: BoardSizeSchema.optional()
+  }),
+  z.object({
+    type: z.literal('USER_RETURN_TO_MATCH')
+  }),
+  z.object({
+    type: z.literal('USER_STUDY_SET_SUBMODE'),
+    subMode: StudySubModeSchema
+  }),
+  z.object({
+    type: z.literal('USER_STUDY_SET_BRUSH'),
+    brush: StudyBrushSchema
+  }),
+  z.object({
+    type: z.literal('USER_STUDY_EDIT_STONE'),
+    coord: CoordStringSchema,
+    action: z.enum(['B', 'W', 'erase', 'toggle']).optional()
+  }),
+  z.object({
+    type: z.literal('USER_STUDY_SET_NEXT_PLAYER'),
+    player: StoneColorSchema
+  }),
+  z.object({
+    type: z.literal('USER_STUDY_CLEAR'),
+    boardSize: BoardSizeSchema.optional()
+  }),
+  z.object({
+    type: z.literal('USER_STUDY_RESET_TO_BASE')
+  }),
+  z.object({
+    type: z.literal('USER_STUDY_ANALYZE')
+  }),
+  z.object({
+    type: z.literal('USER_STUDY_LOAD_CONCEPT'),
+    conceptId: z.string().min(1)
+  }),
+  z.object({
+    type: z.literal('USER_START_MATCH_FROM_STUDY'),
+    userColor: StoneColorSchema,
+    opponentProfile: OpponentProfileSchema.optional(),
+    komi: z.number().optional(),
+    forceDiscardUnsaved: z.boolean().optional()
+  }),
+  z.object({
+    type: z.literal('USER_TOGGLE_HEATMAP'),
+    enabled: z.boolean()
   })
 ]);
 export type ClientMessage = z.infer<typeof ClientMessageSchema>;

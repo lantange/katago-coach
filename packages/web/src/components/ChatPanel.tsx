@@ -12,10 +12,18 @@ interface ChatPanelProps {
   onOpenVariation: (card: VariationCard) => void;
 }
 
-const QUICK_PROMPTS = [
+const MATCH_QUICK_PROMPTS = [
   '请你帮我下这一步',
   '点评一下当前局面',
-  '请在局部范围内与我厮杀'
+  '开启领地热力图看看谁地盘大',
+  '演示一下什么是征子'
+];
+
+const STUDY_QUICK_PROMPTS = [
+  '点评一下白板上的局面',
+  '开启领地热力图看看',
+  '帮我演示什么是倒扑',
+  '回到刚才挂起的实战'
 ];
 
 export const ChatPanel: React.FC<ChatPanelProps> = ({
@@ -40,18 +48,25 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
     setInput('');
   };
 
+  const isStudyMode = state.workspaceMode === 'study';
   const isLockedInChat = state.controlState === 'AGENT_CONVERSATION';
   const inputDisabled = state.controlState === 'AI_THINKING';
+  const quickPrompts = isStudyMode ? STUDY_QUICK_PROMPTS : MATCH_QUICK_PROMPTS;
 
   return (
     <aside className="chat-panel">
       <div className="chat-header">
         <div>
-          <h2>AI 围棋教练</h2>
+          <h2>
+            AI 围棋教练{' '}
+            {isStudyMode && <span className="chat-mode-tag">临时白板对话</span>}
+          </h2>
           <span className="chat-subtitle">
-            {isLockedInChat
-              ? '对话中（左盘已锁定，可继续追问或选择回到棋盘）'
-              : '随时提问，或直接落子对弈'}
+            {isStudyMode
+              ? '白板教学对话为临时会话，不会污染挂起的实战存档'
+              : isLockedInChat
+                ? '对话中（左盘已锁定，可继续追问或选择回到棋盘）'
+                : '随时提问、请求概念演示，或直接落子对弈'}
           </span>
         </div>
       </div>
@@ -59,8 +74,17 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
       <div className="chat-messages">
         {state.chatMessages.length === 0 ? (
           <div className="chat-empty">
-            <p>欢迎来到 KataGo-Coach！</p>
-            <p>你可以在左侧直接下棋，或点击下方快捷指令向老师提问。</p>
+            {isStudyMode ? (
+              <>
+                <p>当前处于自由摆棋白板（无需保存）。</p>
+                <p>你可以在左侧自由摆子/试下，或让教练演示基础概念、分析当前局面。</p>
+              </>
+            ) : (
+              <>
+                <p>欢迎来到 KataGo-Coach！</p>
+                <p>你可以在左侧直接下棋，或切到“摆棋白板”自由学习基础概念。</p>
+              </>
+            )}
           </div>
         ) : (
           state.chatMessages.map((msg, idx) => {
@@ -116,7 +140,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
       </div>
 
       <div className="quick-prompts">
-        {QUICK_PROMPTS.map((q) => (
+        {quickPrompts.map((q) => (
           <button
             key={q}
             type="button"

@@ -57,6 +57,7 @@ interface GoBoardProps {
   activeVariation: ActiveVariationState | null;
   onPendingChange: (coord: string | null) => void;
   onConfirmMove: (coord: string) => void;
+  onStudyEditStone: (coord: string) => void;
   onSelectRegion: (region: LocalRegion) => void;
   onStepVariation: (delta: number) => void;
   onCloseVariation: () => void;
@@ -70,6 +71,7 @@ export const GoBoard: React.FC<GoBoardProps> = ({
   activeVariation,
   onPendingChange,
   onConfirmMove,
+  onStudyEditStone,
   onSelectRegion,
   onStepVariation,
   onCloseVariation,
@@ -80,6 +82,9 @@ export const GoBoard: React.FC<GoBoardProps> = ({
   const [dragCurrent, setDragCurrent] = useState<{ row: number; col: number } | null>(null);
 
   const {
+    workspaceMode,
+    studyState,
+    heatmap,
     boardSize,
     board,
     boardMode,
@@ -88,13 +93,33 @@ export const GoBoard: React.FC<GoBoardProps> = ({
     lastMove,
     koPoint,
     annotations,
-    userColor
+    userColor,
+    nextPlayer
   } = state;
 
+  const isStudyMode = workspaceMode === 'study';
+  const isStudySetup = isStudyMode && studyState?.subMode === 'setup';
   const isViewingVariation = activeVariation !== null;
+  const canEditNow = Boolean(permissions.canEditBoard) && !isSubmitting && !isViewingVariation;
   const canPlayNow = permissions.canPlayMove && !isSubmitting && !isViewingVariation;
+  const isBoardInteractive = canPlayNow || canEditNow;
+  const activeStoneColor = isStudyMode ? nextPlayer : userColor;
   const isInLocalTrial = boardMode === 'local_trial' && localRegion !== null;
   const hasVisibleRegionBox = localRegion !== null && !isViewingVariation;
+  const showHeatmap =
+    Boolean(heatmap?.enabled) &&
+    !isViewingVariation &&
+    (heatmap?.ownership.length ?? 0) === boardSize * boardSize;
+
+  const deadStoneMap = useMemo(() => {
+    const map = new Map<string, { player: 'B' | 'W'; ownership: number }>();
+    if (showHeatmap && heatmap) {
+      for (const d of heatmap.deadStones) {
+        map.set(d.coord.toUpperCase(), { player: d.player, ownership: d.ownership });
+      }
+    }
+    return map;
+  }, [showHeatmap, heatmap]);
 
   // Build read-only display board + variation move numbers when previewing a variation card
   const { displayBoard, variationNumbers } = useMemo(() => {
@@ -161,6 +186,19 @@ export const GoBoard: React.FC<GoBoardProps> = ({
   const handleCellClick = (row: number, col: number) => {
     if (isViewingVariation || permissions.canSelectRegion) return;
     if (isSubmitting) return;
+
+    const coord = pointToCoord(row, col, boardSize);
+
+    // Study setup mode: single-click immediate place/erase
+    if (isStudySetup) {
+      if (!permissions.canEditBoard) {
+        onIllegalClick(permissions.lockReason ?? '当前棋盘已锁定');
+        return;
+      }
+      onStudyEditStone(coord);
+      return;
+    }
+
     if (!permissions.canPlayMove) {
       onIllegalClick(permissions.lockReason ?? '当前棋盘已锁定');
       return;
@@ -171,9 +209,14 @@ export const GoBoard: React.FC<GoBoardProps> = ({
     }
     if (board[row][col] !== null) return;
 
-    const coord = pointToCoord(row, col, boardSize);
     if (koPoint === coord) {
       onIllegalClick('打劫禁着点，请先在别处寻劫材');
+      return;
+    }
+
+    // Study explore mode: single-click immediate play (AI does not respond, instant undo)
+    if (isStudyMode) {
+      onConfirmMove(coord);
       return;
     }
 
@@ -232,15 +275,34 @@ export const GoBoard: React.FC<GoBoardProps> = ({
           </div>
         </div>
       ) : (
-        !permissions.canPlayMove && (
+        !isBoardInteractive && (
           <div className="board-lock-banner" role="status">
             🔒 {permissions.lockReason ?? '棋盘已锁定'}
           </div>
         )
       )}
 
+      {showHeatmap && heatmap && (
+        <div className="heatmap-legend" role="status">
+          <span className="legend-item">
+            <span className="legend-swatch black" /> 黑地
+          </span>
+          <span className="legend-item">
+            <span className="legend-swatch white" /> 白地
+          </span>
+          <span className="legend-item">
+            <span className="legend-dead">✕</span> 判死孤棋（{heatmap.deadStones.length} 子）
+          </span>
+        </div>
+      )}
+      {heatmap?.enabled && heatmap.loading && !showHeatmap && (
+        <div className="heatmap-legend" role="status">
+          ⏳ 正在计算领地与死活热力图...
+        </div>
+      )}
+
       <svg
-        className={`go-board-svg ${!permissions.canPlayMove ? 'locked' : ''}`}
+        className={`go-board-svg ${!isBoardInteractive ? 'locked' : ''}`}
         viewBox={`0 0 ${svgSize} ${svgSize}`}
         aria-label="围棋棋盘"
       >
@@ -336,10 +398,21 @@ export const GoBoard: React.FC<GoBoardProps> = ({
             const isKo = !isViewingVariation && koPoint === coord;
             const isPending = !isViewingVariation && pendingCoord === coord;
             const inRegion = isCellInsideRegion(r, c);
-            const isHover =
+            const isHoverPlay =
               hoverCoord === coord && canPlayNow && inRegion && stone === null && !isKo;
+            const isHoverEdit = hoverCoord === coord && canEditNow;
             const ann = !isViewingVariation ? annotations.find((a) => a.coord === coord) : undefined;
             const varNum = variationNumbers.get(coord);
+            const ownVal = showHeatmap && heatmap ? heatmap.ownership[r * boardSize + c] : 0;
+            const deadInfo = deadStoneMap.get(coord);
+            const annStroke =
+              ann?.color === 'red'
+                ? '#e53935'
+                : ann?.color === 'blue'
+                  ? '#1e88e5'
+                  : ann?.color === 'amber'
+                    ? '#fb8c00'
+                    : '#2e7d32';
 
             return (
               <g
@@ -357,11 +430,27 @@ export const GoBoard: React.FC<GoBoardProps> = ({
                 style={{
                   cursor: permissions.canSelectRegion
                     ? 'crosshair'
-                    : canPlayNow && inRegion && stone === null && !isKo
+                    : canEditNow
                       ? 'pointer'
-                      : 'default'
+                      : canPlayNow && inRegion && stone === null && !isKo
+                        ? 'pointer'
+                        : 'default'
                 }}
               >
+                {/* Ownership territory heatmap overlay (underneath stones) */}
+                {showHeatmap && Math.abs(ownVal) >= 0.15 && (
+                  <rect
+                    x={cx - cell * 0.44}
+                    y={cy - cell * 0.44}
+                    width={cell * 0.88}
+                    height={cell * 0.88}
+                    rx={3}
+                    fill={ownVal > 0 ? '#111827' : '#f8fafc'}
+                    opacity={Math.min(0.62, Math.abs(ownVal) * 0.62)}
+                    pointerEvents="none"
+                  />
+                )}
+
                 {/* Dim outside local trial region */}
                 {isInLocalTrial && !inRegion && (
                   <rect
@@ -394,25 +483,45 @@ export const GoBoard: React.FC<GoBoardProps> = ({
                   />
                 )}
 
-                {/* Hover ghost stone */}
-                {isHover && !isPending && (
+                {/* Hover ghost stone (play mode or study setup brush) */}
+                {isHoverPlay && !isPending && (
                   <circle
                     cx={cx}
                     cy={cy}
                     r={stoneRadius}
-                    fill={userColor === 'B' ? '#111' : '#fff'}
+                    fill={activeStoneColor === 'B' ? '#111' : '#fff'}
                     opacity={0.35}
                   />
                 )}
+                {isHoverEdit && studyState && studyState.brush !== 'erase' && stone === null && (
+                  <circle
+                    cx={cx}
+                    cy={cy}
+                    r={stoneRadius}
+                    fill={studyState.brush === 'B' ? '#111' : '#fff'}
+                    opacity={0.4}
+                  />
+                )}
+                {isHoverEdit && studyState?.brush === 'erase' && stone !== null && (
+                  <circle
+                    cx={cx}
+                    cy={cy}
+                    r={stoneRadius + 2}
+                    fill="none"
+                    stroke="#ef4444"
+                    strokeWidth={2.5}
+                    strokeDasharray="4 2"
+                  />
+                )}
 
-                {/* Pending stone (first click preview) */}
+                {/* Pending stone (first click preview in match mode) */}
                 {isPending && stone === null && (
                   <g>
                     <circle
                       cx={cx}
                       cy={cy}
                       r={stoneRadius}
-                      fill={userColor === 'B' ? 'url(#blackStoneGrad)' : 'url(#whiteStoneGrad)'}
+                      fill={activeStoneColor === 'B' ? 'url(#blackStoneGrad)' : 'url(#whiteStoneGrad)'}
                       stroke="#1a73e8"
                       strokeWidth={2.5}
                       opacity={0.88}
@@ -438,7 +547,40 @@ export const GoBoard: React.FC<GoBoardProps> = ({
                     fill={stone === 'B' ? 'url(#blackStoneGrad)' : 'url(#whiteStoneGrad)'}
                     stroke={stone === 'B' ? '#000' : '#999'}
                     strokeWidth={1}
+                    opacity={deadInfo ? 0.65 : 1}
                   />
+                )}
+
+                {/* Dead stone overlay from ownership heatmap */}
+                {deadInfo && stone !== null && (
+                  <g pointerEvents="none">
+                    <title>{`AI 判断此子已死（归属度 ${Math.round(Math.abs(deadInfo.ownership) * 100)}%）`}</title>
+                    <circle
+                      cx={cx}
+                      cy={cy}
+                      r={stoneRadius * 0.82}
+                      fill="none"
+                      stroke="#ef4444"
+                      strokeWidth={2}
+                      strokeDasharray="3 2"
+                    />
+                    <line
+                      x1={cx - stoneRadius * 0.42}
+                      y1={cy - stoneRadius * 0.42}
+                      x2={cx + stoneRadius * 0.42}
+                      y2={cy + stoneRadius * 0.42}
+                      stroke="#ef4444"
+                      strokeWidth={2.4}
+                    />
+                    <line
+                      x1={cx + stoneRadius * 0.42}
+                      y1={cy - stoneRadius * 0.42}
+                      x2={cx - stoneRadius * 0.42}
+                      y2={cy + stoneRadius * 0.42}
+                      stroke="#ef4444"
+                      strokeWidth={2.4}
+                    />
+                  </g>
                 )}
 
                 {/* Last move indicator */}
@@ -467,24 +609,60 @@ export const GoBoard: React.FC<GoBoardProps> = ({
                   </text>
                 )}
 
-                {/* Agent annotation */}
-                {ann && (
+                {/* Agent annotation: circle / triangle / square / label */}
+                {ann && ann.kind === 'circle' && (
                   <circle
                     cx={cx}
                     cy={cy}
                     r={stoneRadius * 0.65}
                     fill="none"
-                    stroke={
-                      ann.color === 'red'
-                        ? '#e53935'
-                        : ann.color === 'blue'
-                          ? '#1e88e5'
-                          : ann.color === 'amber'
-                            ? '#fb8c00'
-                            : '#2e7d32'
-                    }
+                    stroke={annStroke}
                     strokeWidth={2.6}
+                    pointerEvents="none"
                   />
+                )}
+                {ann && ann.kind === 'square' && (
+                  <rect
+                    x={cx - stoneRadius * 0.55}
+                    y={cy - stoneRadius * 0.55}
+                    width={stoneRadius * 1.1}
+                    height={stoneRadius * 1.1}
+                    fill="none"
+                    stroke={annStroke}
+                    strokeWidth={2.6}
+                    pointerEvents="none"
+                  />
+                )}
+                {ann && ann.kind === 'triangle' && (
+                  <polygon
+                    points={`${cx},${cy - stoneRadius * 0.68} ${cx - stoneRadius * 0.62},${cy + stoneRadius * 0.52} ${cx + stoneRadius * 0.62},${cy + stoneRadius * 0.52}`}
+                    fill="none"
+                    stroke={annStroke}
+                    strokeWidth={2.6}
+                    pointerEvents="none"
+                  />
+                )}
+                {ann && ann.kind === 'label' && (
+                  <g pointerEvents="none">
+                    <circle
+                      cx={cx}
+                      cy={cy}
+                      r={stoneRadius * 0.58}
+                      fill={stone === null ? '#dcb35c' : stone === 'B' ? '#111' : '#fff'}
+                      stroke={annStroke}
+                      strokeWidth={2}
+                    />
+                    <text
+                      x={cx}
+                      y={cy + Math.max(4, cell * 0.12)}
+                      textAnchor="middle"
+                      fontSize={Math.max(11, cell * 0.36)}
+                      fontWeight={700}
+                      fill={annStroke}
+                    >
+                      {ann.text ?? '●'}
+                    </text>
+                  </g>
                 )}
               </g>
             );

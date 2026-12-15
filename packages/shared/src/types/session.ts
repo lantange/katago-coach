@@ -3,6 +3,8 @@ import type { PositionEvalSummary } from './katago.js';
 import {
   BoardAnnotationSchema,
   BoardSizeSchema,
+  CoordStringSchema,
+  InitialStoneSchema,
   LocalRegionSchema,
   MoveCoordSchema,
   MoveRecordSchema,
@@ -11,31 +13,80 @@ import {
   type CapturesCount,
   type CellState,
   type GameResult,
+  type InitialStone,
   type MoveRecord,
   type OpponentProfile
 } from './go.js';
 
+export const WorkspaceModeSchema = z.enum(['match', 'study']);
+export type WorkspaceMode = z.infer<typeof WorkspaceModeSchema>;
+
 /**
  * Single-control-ownership backend state machine.
- * Only USER_PLAYING (when it's user's turn and not viewing a variation) allows user board input.
+ * In match mode: only USER_PLAYING allows user board input.
+ * In study mode: FREE_STUDY allows free stone setup and exploration without triggering AI.
  */
 export const SessionControlStateSchema = z.enum([
   'USER_PLAYING',
   'AI_THINKING',
   'AGENT_CONVERSATION',
   'REGION_SELECTING',
-  'GAME_OVER'
+  'GAME_OVER',
+  'FREE_STUDY'
 ]);
 export type SessionControlState = z.infer<typeof SessionControlStateSchema>;
 
-export const BoardModeSchema = z.enum(['normal_play', 'sandbox_variation', 'local_trial']);
+export const BoardModeSchema = z.enum([
+  'normal_play',
+  'sandbox_variation',
+  'local_trial',
+  'study_whiteboard'
+]);
 export type BoardMode = z.infer<typeof BoardModeSchema>;
+
+export const StudySubModeSchema = z.enum(['setup', 'explore']);
+export type StudySubMode = z.infer<typeof StudySubModeSchema>;
+
+export const StudyBrushSchema = z.enum(['B', 'W', 'erase']);
+export type StudyBrush = z.infer<typeof StudyBrushSchema>;
+
+export const StudyStateSchema = z.object({
+  subMode: StudySubModeSchema,
+  brush: StudyBrushSchema,
+  conceptId: z.string().optional(),
+  conceptTitle: z.string().optional()
+});
+export type StudyState = z.infer<typeof StudyStateSchema>;
+
+export const SuspendedMatchBannerSchema = z.object({
+  gameId: z.string(),
+  boardSize: BoardSizeSchema,
+  turn: z.number().int().min(0),
+  hasUnsavedChanges: z.boolean()
+});
+export type SuspendedMatchBanner = z.infer<typeof SuspendedMatchBannerSchema>;
+
+export const DeadStoneInfoSchema = z.object({
+  coord: CoordStringSchema,
+  player: StoneColorSchema,
+  ownership: z.number()
+});
+export type DeadStoneInfo = z.infer<typeof DeadStoneInfoSchema>;
+
+export const HeatmapDataSchema = z.object({
+  enabled: z.boolean(),
+  loading: z.boolean().optional(),
+  ownership: z.array(z.number()),
+  deadStones: z.array(DeadStoneInfoSchema)
+});
+export type HeatmapData = z.infer<typeof HeatmapDataSchema>;
 
 export const UIPermissionsSchema = z.object({
   canPlayMove: z.boolean(),
   canUndo: z.boolean(),
   canPass: z.boolean(),
   canSelectRegion: z.boolean(),
+  canEditBoard: z.boolean().optional(),
   lockReason: z.string().optional()
 });
 export type UIPermissions = z.infer<typeof UIPermissionsSchema>;
@@ -52,6 +103,9 @@ export const AgentChoiceSchema = z.object({
     'select_region',
     'save_and_new_game',
     'discard_and_new_game',
+    'return_to_match',
+    'save_and_start_from_study',
+    'discard_and_start_from_study',
     'cancel'
   ]),
   payload: z.record(z.unknown()).optional()
@@ -86,12 +140,16 @@ export type ChatMessage = z.infer<typeof ChatMessageSchema>;
 export const SavedGameFileSchema = z.object({
   version: z.literal(1),
   meta: SavedGameMetaSchema,
+  initialStones: z.array(InitialStoneSchema).optional(),
+  initialPlayer: StoneColorSchema.optional(),
   moves: z.array(MoveRecordSchema),
   chatMessages: z.array(ChatMessageSchema)
 });
 export type SavedGameFile = z.infer<typeof SavedGameFileSchema>;
 
 export interface SessionStateSnapshot {
+  workspaceMode: WorkspaceMode;
+  suspendedMatch: SuspendedMatchBanner | null;
   gameId: string;
   boardSize: 9 | 13 | 19;
   userColor: 'B' | 'W';
@@ -101,6 +159,8 @@ export interface SessionStateSnapshot {
   rules: 'chinese';
   controlState: SessionControlState;
   boardMode: BoardMode;
+  initialStones: InitialStone[];
+  initialPlayer: 'B' | 'W';
   turn: number;
   nextPlayer: 'B' | 'W';
   board: CellState[][];
@@ -113,6 +173,8 @@ export interface SessionStateSnapshot {
   localRegion: z.infer<typeof LocalRegionSchema> | null;
   localTrialBaseTurn: number | null;
   evaluation: PositionEvalSummary | null;
+  heatmap: HeatmapData | null;
+  studyState: StudyState | null;
   permissions: UIPermissions;
   chatMessages: ChatMessage[];
 }

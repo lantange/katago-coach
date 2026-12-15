@@ -87,6 +87,20 @@ export const MoveRecordSchema = z.object({
 });
 export type MoveRecord = z.infer<typeof MoveRecordSchema>;
 
+export const InitialStoneSchema = z.object({
+  player: StoneColorSchema,
+  coord: CoordStringSchema
+});
+export type InitialStone = z.infer<typeof InitialStoneSchema>;
+
+export const InitialBoardSetupSchema = z.object({
+  boardSize: BoardSizeSchema,
+  initialStones: z.array(InitialStoneSchema).default([]),
+  initialPlayer: StoneColorSchema.default('B'),
+  komi: z.number().default(7.5)
+});
+export type InitialBoardSetup = z.infer<typeof InitialBoardSetupSchema>;
+
 export interface CapturesCount {
   B: number; // stones captured BY Black
   W: number; // stones captured BY White

@@ -1,4 +1,11 @@
-import type { BoardSize, CellState, GridPoint, MoveCoord, StoneColor } from '@katago-coach/shared';
+import type {
+  BoardSize,
+  CellState,
+  GridPoint,
+  InitialStone,
+  MoveCoord,
+  StoneColor
+} from '@katago-coach/shared';
 import { gtpToPoint, pointToGtp } from './coords.js';
 
 export type IllegalMoveReason =
@@ -242,4 +249,110 @@ export function listLegalMoves(
     }
   }
   return legal;
+}
+
+export function boardToInitialStones(board: CellState[][]): InitialStone[] {
+  const boardSize = board.length as BoardSize;
+  const stones: InitialStone[] = [];
+  for (let row = 0; row < boardSize; row++) {
+    for (let col = 0; col < boardSize; col++) {
+      const cell = board[row][col];
+      if (cell !== null) {
+        stones.push({ player: cell, coord: pointToGtp({ row, col }, boardSize) });
+      }
+    }
+  }
+  return stones;
+}
+
+export type ValidateInitialBoardResult =
+  | {
+      ok: true;
+      board: CellState[][];
+      boardHash: string;
+      normalizedStones: InitialStone[];
+    }
+  | {
+      ok: false;
+      reason: 'INVALID_COORD' | 'DUPLICATE_COORD' | 'ZERO_LIBERTY_GROUP';
+      message: string;
+      invalidCoords?: string[];
+    };
+
+/**
+ * Deterministic validation for arbitrary static stone setups (`initialStones`):
+ * - All coordinates must be in bounds for `boardSize`
+ * - No duplicate coordinates
+ * - Every connected stone group must have at least 1 liberty (unless `allowZeroLiberty` is true)
+ */
+export function validateInitialBoard(
+  boardSize: BoardSize,
+  initialStones: InitialStone[],
+  options?: { allowZeroLiberty?: boolean }
+): ValidateInitialBoardResult {
+  const board = createEmptyBoard(boardSize);
+  const seen = new Set<string>();
+  const normalizedStones: InitialStone[] = [];
+
+  for (const item of initialStones) {
+    const upper = item.coord.toUpperCase();
+    const pt = gtpToPoint(upper, boardSize);
+    if (!pt) {
+      return {
+        ok: false,
+        reason: 'INVALID_COORD',
+        message: `初始摆子坐标 ${item.coord} 超出 ${boardSize}×${boardSize} 棋盘范围`,
+        invalidCoords: [item.coord]
+      };
+    }
+    if (seen.has(upper)) {
+      return {
+        ok: false,
+        reason: 'DUPLICATE_COORD',
+        message: `初始摆子存在重复坐标：${upper}`,
+        invalidCoords: [upper]
+      };
+    }
+    seen.add(upper);
+    board[pt.row][pt.col] = item.player;
+    normalizedStones.push({ player: item.player, coord: upper });
+  }
+
+  if (!options?.allowZeroLiberty) {
+    const checked = new Set<string>();
+    const deadCoords: string[] = [];
+    for (let row = 0; row < boardSize; row++) {
+      for (let col = 0; col < boardSize; col++) {
+        if (board[row][col] === null) continue;
+        const key = `${row},${col}`;
+        if (checked.has(key)) continue;
+        const group = getGroupAndLiberties(board, { row, col });
+        if (!group) continue;
+        for (const s of group.stones) {
+          checked.add(`${s.row},${s.col}`);
+        }
+        if (group.liberties.length === 0) {
+          for (const s of group.stones) {
+            deadCoords.push(pointToGtp(s, boardSize));
+          }
+        }
+      }
+    }
+    if (deadCoords.length > 0) {
+      deadCoords.sort();
+      return {
+        ok: false,
+        reason: 'ZERO_LIBERTY_GROUP',
+        message: `盘面存在无气死子（${deadCoords.join('、')}），请先修正摆子再继续`,
+        invalidCoords: deadCoords
+      };
+    }
+  }
+
+  return {
+    ok: true,
+    board,
+    boardHash: boardToHash(board),
+    normalizedStones
+  };
 }

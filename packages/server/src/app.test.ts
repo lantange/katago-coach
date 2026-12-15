@@ -149,4 +149,61 @@ describe('Server WebSocket integration', () => {
 
     client.ws.close();
   });
+
+  it('supports Scheme B study whiteboard, concept demos, heatmap toggle, and lossless return to match over WS', async () => {
+    const conceptsRes = await bundle.app.inject({ method: 'GET', url: '/api/concepts' });
+    expect(conceptsRes.statusCode).toBe(200);
+    const conceptsJson = conceptsRes.json() as { concepts: Array<{ id: string }> };
+    expect(conceptsJson.concepts.length).toBeGreaterThanOrEqual(10);
+
+    const client = createWsClient(wsUrl);
+    await client.openPromise;
+
+    await client.nextMessage((m) => m.type === 'STATE_SYNC');
+
+    // Play 1 turn in match (unsaved)
+    client.ws.send(JSON.stringify({ type: 'USER_PLAY_MOVE', coord: 'E5' }));
+    await client.nextMessage(
+      (m) => m.type === 'STATE_SYNC' && m.state.turn === 2 && m.state.controlState === 'USER_PLAYING'
+    );
+
+    // Enter study whiteboard (suspends match)
+    client.ws.send(JSON.stringify({ type: 'USER_ENTER_STUDY', copyFromMatch: false }));
+    const studySync = await client.nextMessage(
+      (m) => m.type === 'STATE_SYNC' && m.state.workspaceMode === 'study'
+    );
+    if (studySync.type === 'STATE_SYNC') {
+      expect(studySync.state.suspendedMatch?.turn).toBe(2);
+      expect(studySync.state.suspendedMatch?.hasUnsavedChanges).toBe(true);
+      expect(studySync.state.hasUnsavedChanges).toBe(false);
+    }
+
+    // Load concept demo + toggle ownership heatmap
+    client.ws.send(JSON.stringify({ type: 'USER_STUDY_LOAD_CONCEPT', conceptId: 'snapback' }));
+    const conceptSync = await client.nextMessage(
+      (m) => m.type === 'STATE_SYNC' && m.state.studyState?.conceptId === 'snapback'
+    );
+    expect(conceptSync.type).toBe('STATE_SYNC');
+
+    client.ws.send(JSON.stringify({ type: 'USER_TOGGLE_HEATMAP', enabled: true }));
+    const heatmapSync = await client.nextMessage(
+      (m) =>
+        m.type === 'STATE_SYNC' &&
+        m.state.heatmap?.enabled === true &&
+        m.state.heatmap.ownership.length === 81
+    );
+    expect(heatmapSync.type).toBe('STATE_SYNC');
+
+    // Return to match -> exact match state restored
+    client.ws.send(JSON.stringify({ type: 'USER_RETURN_TO_MATCH' }));
+    const backSync = await client.nextMessage(
+      (m) => m.type === 'STATE_SYNC' && m.state.workspaceMode === 'match'
+    );
+    if (backSync.type === 'STATE_SYNC') {
+      expect(backSync.state.turn).toBe(2);
+      expect(backSync.state.hasUnsavedChanges).toBe(true);
+    }
+
+    client.ws.close();
+  });
 });

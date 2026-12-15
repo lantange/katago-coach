@@ -6,6 +6,7 @@ import {
   BoardSizeSchema,
   CoordStringSchema,
   getOpponentProfileLabel,
+  InitialStoneSchema,
   LocalRegionSchema,
   MoveCoordSchema,
   OPPONENT_PROFILE_OPTIONS,
@@ -14,6 +15,7 @@ import {
 } from '@katago-coach/shared';
 import {
   computeScoreDeltaForMover,
+  summarizeOwnershipByZone,
   toPositionEvalSummary
 } from '../analyzer/featureExtractor.js';
 import {
@@ -30,7 +32,23 @@ import {
 } from '../game/rules.js';
 import { SessionError } from '../game/sessionManager.js';
 import { buildBidirectionalAllowMoves } from '../katago/types.js';
+import { CONCEPT_DEMOS, listConceptDemos } from '../teaching/conceptDemos.js';
 import { ToolRegistry } from './registry.js';
+
+function getInitialKataGoFields(session: {
+  getInitialStones: () => Array<{ player: 'B' | 'W'; coord: string }>;
+  getInitialPlayer: () => 'B' | 'W';
+}) {
+  const initStones = session.getInitialStones();
+  const initPlayer = session.getInitialPlayer();
+  return {
+    initialStones:
+      initStones.length > 0
+        ? initStones.map((s) => [s.player, s.coord] as ['B' | 'W', string])
+        : undefined,
+    initialPlayer: initStones.length > 0 || initPlayer === 'W' ? initPlayer : undefined
+  };
+}
 
 export function createCoachToolRegistry(): ToolRegistry {
   const registry = new ToolRegistry();
@@ -39,7 +57,7 @@ export function createCoachToolRegistry(): ToolRegistry {
   registry.register({
     name: 'evaluate_position',
     description:
-      '调用 KataGo 评估当前盘面，返回黑棋视角胜率、目差、Top 3 推荐着法与后续变化图 PV，以及上一手（若有缓存）的分析对比。',
+      '调用 KataGo 评估当前盘面，返回黑棋视角胜率、目差、Top 3 推荐着法与后续变化图 PV、九宫格领地与判死孤棋摘要（不会改变棋盘热力图开关状态），以及上一手（若有缓存）的分析对比。',
     parameters: {
       type: Type.OBJECT,
       properties: {
@@ -57,22 +75,34 @@ export function createCoachToolRegistry(): ToolRegistry {
           ? buildBidirectionalAllowMoves(snap.boardSize, snap.localRegion, 12)
           : undefined;
 
-      const useHumanContext = snap.opponentProfile !== 'superhuman' && snap.hasHumanModel;
+      const useHumanContext =
+        snap.workspaceMode === 'match' &&
+        snap.opponentProfile !== 'superhuman' &&
+        snap.hasHumanModel;
+      const initFields = getInitialKataGoFields(session);
       const res = await katagoEngine.analyze({
         id: `eval_${snap.gameId}_t${snap.turn}_${Date.now()}`,
         boardXSize: snap.boardSize,
         boardYSize: snap.boardSize,
         rules: 'chinese',
         komi: snap.komi,
+        ...initFields,
         moves,
         maxVisits: args.maxVisits ?? 200,
         includePolicy: useHumanContext ? true : undefined,
+        includeOwnership: true,
         overrideSettings: useHumanContext ? { humanSLProfile: snap.opponentProfile } : undefined,
         allowMoves
       });
 
       const summary = toPositionEvalSummary(res);
       session.cacheTurnEvaluation(snap.turn, summary);
+
+      const ownershipReport =
+        res.response.ownership &&
+        res.response.ownership.length === snap.boardSize * snap.boardSize
+          ? summarizeOwnershipByZone(snap.board, res.response.ownership)
+          : null;
 
       const prevTurnEval = snap.turn > 0 ? session.getCachedTurnEvaluation(snap.turn - 1) : null;
       const lastMoveScoreDelta =
@@ -102,7 +132,8 @@ export function createCoachToolRegistry(): ToolRegistry {
           lastMoveLiberties,
           lastMoveScoreDelta,
           cachedPrevTurnTopMoves: prevTurnEval?.topMoves ?? null,
-          evaluation: summary
+          evaluation: summary,
+          ownershipReport
         }
       };
     }
@@ -152,12 +183,14 @@ export function createCoachToolRegistry(): ToolRegistry {
       }
 
       const baseMoves = session.getMovesHistory().map((m) => [m.player, m.coord] as ['B' | 'W', string]);
+      const initFields = getInitialKataGoFields(session);
       const baseRes = await katagoEngine.analyze({
         id: `sim_base_${Date.now()}`,
         boardXSize: snap.boardSize,
         boardYSize: snap.boardSize,
         rules: 'chinese',
         komi: snap.komi,
+        ...initFields,
         moves: baseMoves,
         maxVisits: 120
       });
@@ -167,6 +200,7 @@ export function createCoachToolRegistry(): ToolRegistry {
         boardYSize: snap.boardSize,
         rules: 'chinese',
         komi: snap.komi,
+        ...initFields,
         moves: [...baseMoves, ...simTuples],
         maxVisits: 160
       });
@@ -253,12 +287,14 @@ export function createCoachToolRegistry(): ToolRegistry {
     execute: async (args, { session, katagoEngine, collector }) => {
       const snap = session.getSnapshot();
       const moves = session.getMovesHistory().map((m) => [m.player, m.coord] as ['B' | 'W', string]);
+      const initFields = getInitialKataGoFields(session);
       const evalRes = await katagoEngine.analyze({
         id: `assist_${snap.gameId}_t${snap.turn}_${Date.now()}`,
         boardXSize: snap.boardSize,
         boardYSize: snap.boardSize,
         rules: 'chinese',
         komi: snap.komi,
+        ...initFields,
         moves,
         maxVisits: 200
       });
@@ -643,6 +679,241 @@ export function createCoachToolRegistry(): ToolRegistry {
       return {
         ok: true,
         data: { controlState: snap.controlState, turn: snap.turn, canPlayMove: snap.permissions.canPlayMove }
+      };
+    }
+  });
+
+  // 10. switch_workspace_mode (M2.1: Scheme B suspend/restore)
+  registry.register({
+    name: 'switch_workspace_mode',
+    description:
+      '切换左侧棋盘工作模式：enter_study（挂起当前实战并进入临时摆棋白板，可选复制当前实战局面到白板研究）或 return_to_match（丢弃临时白板，无损返回后台挂起的实战对局）。',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        action: {
+          type: Type.STRING,
+          enum: ['enter_study', 'return_to_match']
+        },
+        copyFromMatch: {
+          type: Type.BOOLEAN,
+          description: '进入白板时是否将当前实战盘面复制过去自由研究'
+        },
+        boardSize: {
+          type: Type.INTEGER,
+          description: '新白板棋盘路数（9、13 或 19），copyFromMatch=true 时忽略'
+        }
+      },
+      required: ['action']
+    },
+    schema: z.object({
+      action: z.enum(['enter_study', 'return_to_match']),
+      copyFromMatch: z.boolean().optional(),
+      boardSize: BoardSizeSchema.optional()
+    }),
+    execute: async (args, { session }) => {
+      if (args.action === 'return_to_match') {
+        const snap = session.returnToMatch();
+        return {
+          ok: true,
+          data: {
+            workspaceMode: snap.workspaceMode,
+            turn: snap.turn,
+            boardSize: snap.boardSize,
+            note: '已丢弃临时白板，无损返回原实战对局'
+          }
+        };
+      }
+      const snap = session.enterStudyMode({
+        copyFromMatch: args.copyFromMatch,
+        boardSize: args.boardSize,
+        fromAgent: true
+      });
+      return {
+        ok: true,
+        data: {
+          workspaceMode: snap.workspaceMode,
+          boardSize: snap.boardSize,
+          initialStoneCount: snap.initialStones.length,
+          suspendedMatch: snap.suspendedMatch
+        }
+      };
+    }
+  });
+
+  // 11. setup_board_position (M2.1: Whiteboard arbitrary setup with deterministic validation)
+  registry.register({
+    name: 'setup_board_position',
+    description:
+      '在临时摆棋白板上摆出指定的静态棋子局面（自动挂起原实战并校验坐标合法性与无 0 气死子）。适合按用户明确给出的坐标摆棋演示。',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        boardSize: { type: Type.INTEGER, description: '棋盘路数（9、13 或 19）' },
+        initialStones: {
+          type: Type.ARRAY,
+          items: {
+            type: Type.OBJECT,
+            properties: {
+              player: { type: Type.STRING, enum: ['B', 'W'] },
+              coord: { type: Type.STRING }
+            },
+            required: ['player', 'coord']
+          },
+          description: '要摆在白板上的黑白子坐标列表'
+        },
+        initialPlayer: { type: Type.STRING, enum: ['B', 'W'], description: '接下来轮到哪方走，默认 B' },
+        komi: { type: Type.NUMBER, description: '贴目，残局/局部演示可设 0，默认 7.5' },
+        annotations: {
+          type: Type.ARRAY,
+          items: {
+            type: Type.OBJECT,
+            properties: {
+              coord: { type: Type.STRING },
+              kind: { type: Type.STRING, enum: ['circle', 'triangle', 'square', 'label'] },
+              color: { type: Type.STRING, enum: ['red', 'green', 'blue', 'amber'] },
+              text: { type: Type.STRING }
+            },
+            required: ['coord', 'kind']
+          }
+        }
+      },
+      required: ['initialStones']
+    },
+    schema: z.object({
+      boardSize: BoardSizeSchema.optional(),
+      initialStones: z.array(InitialStoneSchema).max(200),
+      initialPlayer: StoneColorSchema.optional(),
+      komi: z.number().optional(),
+      annotations: z.array(BoardAnnotationSchema).max(12).optional()
+    }),
+    execute: async (args, { session }) => {
+      const snap = session.studySetupPosition({
+        boardSize: args.boardSize,
+        initialStones: args.initialStones,
+        initialPlayer: args.initialPlayer ?? 'B',
+        komi: args.komi ?? 7.5,
+        annotations: args.annotations?.map((a) => ({ ...a, color: a.color ?? 'green' })),
+        subMode: 'explore',
+        fromAgent: true
+      });
+      return {
+        ok: true,
+        data: {
+          workspaceMode: snap.workspaceMode,
+          boardSize: snap.boardSize,
+          stoneCount: snap.initialStones.length,
+          nextPlayer: snap.nextPlayer,
+          suspendedMatch: snap.suspendedMatch
+        }
+      };
+    }
+  });
+
+  // 12. load_concept_demo (M2.1: Zero-hallucination beginner concept templates)
+  registry.register({
+    name: 'load_concept_demo',
+    description:
+      '加载内置的围棋入门基础概念演示图形到临时白板（自动挂起原实战、加标注并推送可点击变化图卡片）。支持 list 查看全部概念，或直接传 conceptId（liberties/atari/tiger_mouth/simple_ko/true_vs_false_eye/ladder/net/snapback/connect_and_die/seki）。',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        action: {
+          type: Type.STRING,
+          enum: ['load', 'list'],
+          description: '默认 load；传 list 返回全部可用基础概念清单'
+        },
+        conceptId: {
+          type: Type.STRING,
+          enum: CONCEPT_DEMOS.map((c) => c.id),
+          description: '概念模板 ID'
+        }
+      }
+    },
+    schema: z.object({
+      action: z.enum(['load', 'list']).optional(),
+      conceptId: z.string().optional()
+    }),
+    execute: async (args, { session, collector }) => {
+      if (args.action === 'list' || !args.conceptId) {
+        return {
+          ok: true,
+          data: { concepts: listConceptDemos() }
+        };
+      }
+
+      const { snapshot, concept } = session.studyLoadConcept(args.conceptId, true);
+
+      // Validate and push built-in demoMoves as a clickable variation card
+      let board = cloneBoard(snapshot.board);
+      let player = snapshot.nextPlayer;
+      let prevHash2: string | null = null;
+      let prevHash1 = boardToHash(board);
+      const validatedMoves: Array<{ player: 'B' | 'W'; coord: string }> = [];
+
+      for (const coord of concept.demoMoves) {
+        const applied = tryApplyMove(board, player, coord, prevHash2);
+        if (!applied.ok) break;
+        validatedMoves.push({ player, coord });
+        board = applied.board;
+        prevHash2 = prevHash1;
+        prevHash1 = applied.boardHash;
+        player = opponentOf(player);
+      }
+
+      if (validatedMoves.length > 0) {
+        collector.variations.push({
+          variationId: randomUUID().slice(0, 8),
+          title: concept.demoTitle,
+          baseTurn: 0,
+          baseBoard: cloneBoard(snapshot.board),
+          moves: validatedMoves,
+          description: concept.summary
+        });
+      }
+
+      return {
+        ok: true,
+        data: {
+          conceptId: concept.id,
+          title: concept.title,
+          category: concept.category,
+          summary: concept.summary,
+          explanation: concept.explanation,
+          demoMoves: validatedMoves,
+          suspendedMatch: snapshot.suspendedMatch
+        }
+      };
+    }
+  });
+
+  // 13. toggle_ownership_heatmap (M2.1: Ownership territory & dead-stone overlay)
+  registry.register({
+    name: 'toggle_ownership_heatmap',
+    description:
+      '【仅限用户明确要求在界面上打开或关闭热力图时调用】切换左侧棋盘的领地与死子热力图图层。若只是需要评估局面、判断死活或分析地盘大小，请调用 evaluate_position（已自带 ownershipReport），切勿擅自开启热力图。',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        enabled: {
+          type: Type.BOOLEAN,
+          description: 'true 开启热力图，false 关闭热力图'
+        }
+      },
+      required: ['enabled']
+    },
+    schema: z.object({
+      enabled: z.boolean()
+    }),
+    execute: async (args, { session }) => {
+      const { snapshot, report } = await session.toggleHeatmap(args.enabled);
+      return {
+        ok: true,
+        data: {
+          enabled: args.enabled,
+          workspaceMode: snapshot.workspaceMode,
+          report
+        }
       };
     }
   });

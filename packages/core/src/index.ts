@@ -9,6 +9,7 @@ export * from './katago/mockEngine.js';
 export * from './katago/realEngine.js';
 export * from './analyzer/featureExtractor.js';
 export * from './analyzer/localRegion.js';
+export * from './teaching/conceptDemos.js';
 export * from './tools/registry.js';
 export * from './tools/coachTools.js';
 export * from './agent/geminiClient.js';
