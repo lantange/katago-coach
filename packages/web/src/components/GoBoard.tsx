@@ -249,29 +249,39 @@ export const GoBoard: React.FC<GoBoardProps> = ({
   return (
     <div className="board-wrapper">
       {isViewingVariation ? (
-        <div className="variation-bar">
-          <span>
-            📖 变化图演示：<strong>{activeVariation.card.title}</strong> ({activeVariation.step}/
-            {activeVariation.card.moves.length})
-          </span>
-          <div className="variation-controls">
-            <button
-              className="btn btn-xs"
-              disabled={activeVariation.step <= 0}
-              onClick={() => onStepVariation(-1)}
-            >
-              上一步
-            </button>
-            <button
-              className="btn btn-xs"
-              disabled={activeVariation.step >= activeVariation.card.moves.length}
-              onClick={() => onStepVariation(1)}
-            >
-              下一步
-            </button>
-            <button className="btn btn-primary btn-xs" onClick={onCloseVariation}>
-              退出变化图
-            </button>
+        <div className="variation-bar-wrap">
+          <div className="variation-bar">
+            <span>
+              📖 变化图演示：<strong>{activeVariation.card.title}</strong> ({activeVariation.step}/
+              {activeVariation.card.moves.length})
+            </span>
+            <div className="variation-controls">
+              <button
+                className="btn btn-xs"
+                disabled={activeVariation.step <= 0}
+                onClick={() => onStepVariation(-1)}
+              >
+                上一步
+              </button>
+              <button
+                className="btn btn-xs"
+                disabled={activeVariation.step >= activeVariation.card.moves.length}
+                onClick={() => onStepVariation(1)}
+              >
+                下一步
+              </button>
+              <button className="btn btn-primary btn-xs" onClick={onCloseVariation}>
+                退出变化图
+              </button>
+            </div>
+          </div>
+          <div className="variation-caption" role="status">
+            {activeVariation.step === 0
+              ? '起始盘面 · 点击「下一步」逐步查看战术变化'
+              : activeVariation.card.moves[activeVariation.step - 1]?.caption ??
+                `第 ${activeVariation.step} 手：${
+                  activeVariation.card.moves[activeVariation.step - 1]?.player === 'B' ? '黑' : '白'
+                } ${activeVariation.card.moves[activeVariation.step - 1]?.coord}`}
           </div>
         </div>
       ) : (

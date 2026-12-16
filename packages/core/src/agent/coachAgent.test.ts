@@ -112,10 +112,11 @@ describe('CoachAgent ReAct Tool-Use loop across 3 teaching scenarios', () => {
     expect(snap.controlState).toBe('AGENT_CONVERSATION');
     const lastMsg2 = snap.chatMessages[snap.chatMessages.length - 1];
     expect(lastMsg2.variations).toHaveLength(1);
-    expect(lastMsg2.variations?.[0].moves).toEqual([
+    expect(lastMsg2.variations?.[0].moves).toMatchObject([
       { player: 'W', coord: 'D4' },
       { player: 'B', coord: 'F6' }
     ]);
+    expect(lastMsg2.variations?.[0].moves[0].caption).toBeTruthy();
   });
 
   it('Scenario 2: infer_local_region + manage_local_trial preview & choices', async () => {

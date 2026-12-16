@@ -15,9 +15,9 @@ import {
 } from '@katago-coach/shared';
 import {
   computeScoreDeltaForMover,
-  summarizeOwnershipByZone,
   toPositionEvalSummary
 } from '../analyzer/featureExtractor.js';
+import { analyzePvSequence } from '../analyzer/pvAnalyzer.js';
 import {
   inferLocalRegion,
   type NamedBoardArea
@@ -30,7 +30,7 @@ import {
   opponentOf,
   tryApplyMove
 } from '../game/rules.js';
-import { SessionError } from '../game/sessionManager.js';
+import { buildPositionAnalysisEntry, SessionError } from '../game/sessionManager.js';
 import { buildBidirectionalAllowMoves } from '../katago/types.js';
 import { CONCEPT_DEMOS, listConceptDemos } from '../teaching/conceptDemos.js';
 import { ToolRegistry } from './registry.js';
@@ -57,7 +57,7 @@ export function createCoachToolRegistry(): ToolRegistry {
   registry.register({
     name: 'evaluate_position',
     description:
-      '调用 KataGo 评估当前盘面，返回黑棋视角胜率、目差、Top 3 推荐着法与后续变化图 PV、九宫格领地与判死孤棋摘要（不会改变棋盘热力图开关状态），以及上一手（若有缓存）的分析对比。',
+      '调用 KataGo（带同盘面缓存与代走快照复用）评估当前盘面，返回黑棋视角胜率、目差、Top 3 推荐着法与 PV 战术解码剧本（含逐手提子/打吃/气数/脱先与局部 ASCII 切片）、一选 vs 备选的领地/死活归因差值（moveOwnershipDiffs）、九宫格领地与判死孤棋摘要（不会改变热力图开关）。',
     parameters: {
       type: Type.OBJECT,
       properties: {
@@ -69,50 +69,7 @@ export function createCoachToolRegistry(): ToolRegistry {
     }),
     execute: async (args, { session, katagoEngine }) => {
       const snap = session.getSnapshot();
-      const moves = session.getMovesHistory().map((m) => [m.player, m.coord] as ['B' | 'W', string]);
-      const allowMoves =
-        snap.boardMode === 'local_trial' && snap.localRegion
-          ? buildBidirectionalAllowMoves(snap.boardSize, snap.localRegion, 12)
-          : undefined;
-
-      const useHumanContext =
-        snap.workspaceMode === 'match' &&
-        snap.opponentProfile !== 'superhuman' &&
-        snap.hasHumanModel;
-      const initFields = getInitialKataGoFields(session);
-      const res = await katagoEngine.analyze({
-        id: `eval_${snap.gameId}_t${snap.turn}_${Date.now()}`,
-        boardXSize: snap.boardSize,
-        boardYSize: snap.boardSize,
-        rules: 'chinese',
-        komi: snap.komi,
-        ...initFields,
-        moves,
-        maxVisits: args.maxVisits ?? 200,
-        includePolicy: useHumanContext ? true : undefined,
-        includeOwnership: true,
-        overrideSettings: useHumanContext ? { humanSLProfile: snap.opponentProfile } : undefined,
-        allowMoves
-      });
-
-      const summary = toPositionEvalSummary(res);
-      session.cacheTurnEvaluation(snap.turn, summary);
-
-      const ownershipReport =
-        res.response.ownership &&
-        res.response.ownership.length === snap.boardSize * snap.boardSize
-          ? summarizeOwnershipByZone(snap.board, res.response.ownership)
-          : null;
-
-      const prevTurnEval = snap.turn > 0 ? session.getCachedTurnEvaluation(snap.turn - 1) : null;
-      const lastMoveScoreDelta =
-        prevTurnEval && snap.lastMove
-          ? computeScoreDeltaForMover(
-              snap.lastMove.player,
-              prevTurnEval.blackScoreLead,
-              summary.blackScoreLead
-            )
-          : undefined;
+      const requestedVisits = args.maxVisits ?? 200;
 
       // Local liberty info around last move if non-pass
       let lastMoveLiberties: number | undefined;
@@ -123,17 +80,120 @@ export function createCoachToolRegistry(): ToolRegistry {
         }
       }
 
+      // Fast-path 1: Reuse turn-T snapshot when user just asked "为什么要下这里？" right after assisted Top-1 move
+      const assistedCtx = session.getAssistedMoveContext();
+      if (
+        snap.workspaceMode === 'match' &&
+        assistedCtx &&
+        assistedCtx.wasTopMove &&
+        snap.turn === assistedCtx.turnBefore + 1 &&
+        snap.lastMove?.coord.toUpperCase() === assistedCtx.playedCoord.toUpperCase()
+      ) {
+        const before = assistedCtx.beforeAnalysis;
+        const top1Pv = before.summary.topMoves[0]?.pv ?? [];
+        const continuationPvAfterAssistedMove =
+          top1Pv.length > 1 && top1Pv[0].toUpperCase() === assistedCtx.playedCoord.toUpperCase()
+            ? top1Pv.slice(1)
+            : [];
+        return {
+          ok: true,
+          data: {
+            fromCache: true,
+            reusedAssistedTopMoveSnapshot: true,
+            turn: snap.turn,
+            nextPlayer: snap.nextPlayer,
+            lastMove: snap.lastMove
+              ? { player: snap.lastMove.player, coord: snap.lastMove.coord }
+              : null,
+            lastMoveLiberties,
+            lastMoveScoreDelta: 0,
+            cachedPrevTurnTopMoves: before.summary.topMoves,
+            continuationPvAfterAssistedMove,
+            evaluation: before.summary,
+            ownershipReport: before.ownershipReport,
+            moveOwnershipDiffs: before.moveOwnershipDiffs,
+            topPvAnalyses: before.topPvAnalyses
+          }
+        };
+      }
+
+      const useHumanContext =
+        snap.workspaceMode === 'match' &&
+        snap.opponentProfile !== 'superhuman' &&
+        snap.hasHumanModel;
+      const profileKey = useHumanContext ? snap.opponentProfile : '';
+
+      // Fast-path 2: Same-position boardHash cache hit
+      let entry = session.getCachedPositionAnalysis({
+        minVisits: requestedVisits,
+        profile: profileKey
+      });
+      let fromCache = entry !== null;
+
+      if (!entry) {
+        const moves = session
+          .getMovesHistory()
+          .map((m) => [m.player, m.coord] as ['B' | 'W', string]);
+        const allowMoves =
+          snap.boardMode === 'local_trial' && snap.localRegion
+            ? buildBidirectionalAllowMoves(snap.boardSize, snap.localRegion, 12)
+            : undefined;
+        const initFields = getInitialKataGoFields(session);
+        const res = await katagoEngine.analyze({
+          id: `eval_${snap.gameId}_t${snap.turn}_${Date.now()}`,
+          boardXSize: snap.boardSize,
+          boardYSize: snap.boardSize,
+          rules: 'chinese',
+          komi: snap.komi,
+          ...initFields,
+          moves,
+          maxVisits: requestedVisits,
+          includePolicy: useHumanContext ? true : undefined,
+          includeOwnership: true,
+          includeMovesOwnership: true,
+          overrideSettings: useHumanContext ? { humanSLProfile: snap.opponentProfile } : undefined,
+          allowMoves
+        });
+
+        entry = buildPositionAnalysisEntry({
+          board: snap.board,
+          boardHash: session.getActiveBoardHash(),
+          nextPlayer: snap.nextPlayer,
+          prevBoardHashBeforeOpponent: session.getPrevBoardHashBeforeOpponent(),
+          lastMoveCoord: snap.lastMove?.coord ?? null,
+          maxVisits: requestedVisits,
+          katagoResult: res
+        });
+        session.cachePositionAnalysis(entry, { profile: profileKey });
+        fromCache = false;
+      }
+
+      session.cacheTurnEvaluation(snap.turn, entry.summary);
+
+      const prevTurnEval = snap.turn > 0 ? session.getCachedTurnEvaluation(snap.turn - 1) : null;
+      const lastMoveScoreDelta =
+        prevTurnEval && snap.lastMove
+          ? computeScoreDeltaForMover(
+              snap.lastMove.player,
+              prevTurnEval.blackScoreLead,
+              entry.summary.blackScoreLead
+            )
+          : undefined;
+
       return {
         ok: true,
         data: {
+          fromCache,
           turn: snap.turn,
           nextPlayer: snap.nextPlayer,
           lastMove: snap.lastMove ? { player: snap.lastMove.player, coord: snap.lastMove.coord } : null,
           lastMoveLiberties,
           lastMoveScoreDelta,
           cachedPrevTurnTopMoves: prevTurnEval?.topMoves ?? null,
-          evaluation: summary,
-          ownershipReport
+          evaluation: entry.summary,
+          ownershipReport: entry.ownershipReport,
+          moveOwnershipDiffs: entry.moveOwnershipDiffs,
+          topPvAnalyses: entry.topPvAnalyses
         }
       };
     }
@@ -210,13 +270,29 @@ export function createCoachToolRegistry(): ToolRegistry {
         baseRes.response.rootInfo.scoreLead,
         afterRes.response.rootInfo.scoreLead
       );
+      const afterSummary = toPositionEvalSummary(afterRes);
+      const refutationPv = afterSummary.topMoves[0]?.pv ?? [];
+      const refutationAnalysis =
+        refutationPv.length > 0
+          ? analyzePvSequence(
+              board,
+              player,
+              refutationPv.map((c) => (c.toLowerCase() === 'pass' ? 'pass' : c.toUpperCase())),
+              {
+                prevBoardHashBeforeOpponent: prevHash2,
+                anchorCoord: args.moves[args.moves.length - 1],
+                includeLocalCrops: true
+              }
+            )
+          : null;
 
       return {
         ok: true,
         data: {
           simulatedMoves: simTuples,
           scoreDeltaForMover: scoreDeltaForFirstMover,
-          afterEvaluation: toPositionEvalSummary(afterRes)
+          afterEvaluation: afterSummary,
+          refutationAnalysis
         }
       };
     }
@@ -286,25 +362,55 @@ export function createCoachToolRegistry(): ToolRegistry {
     }),
     execute: async (args, { session, katagoEngine, collector }) => {
       const snap = session.getSnapshot();
-      const moves = session.getMovesHistory().map((m) => [m.player, m.coord] as ['B' | 'W', string]);
-      const initFields = getInitialKataGoFields(session);
-      const evalRes = await katagoEngine.analyze({
-        id: `assist_${snap.gameId}_t${snap.turn}_${Date.now()}`,
-        boardXSize: snap.boardSize,
-        boardYSize: snap.boardSize,
-        rules: 'chinese',
-        komi: snap.komi,
-        ...initFields,
-        moves,
-        maxVisits: 200
+      const useHumanContext =
+        snap.workspaceMode === 'match' &&
+        snap.opponentProfile !== 'superhuman' &&
+        snap.hasHumanModel;
+      const profileKey = useHumanContext ? snap.opponentProfile : '';
+
+      let beforeAnalysis = session.getCachedPositionAnalysis({
+        minVisits: 200,
+        profile: profileKey
       });
 
-      const beforeSummary = toPositionEvalSummary(evalRes);
-      session.cacheTurnEvaluation(snap.turn, beforeSummary);
+      if (!beforeAnalysis) {
+        const moves = session
+          .getMovesHistory()
+          .map((m) => [m.player, m.coord] as ['B' | 'W', string]);
+        const initFields = getInitialKataGoFields(session);
+        const evalRes = await katagoEngine.analyze({
+          id: `assist_${snap.gameId}_t${snap.turn}_${Date.now()}`,
+          boardXSize: snap.boardSize,
+          boardYSize: snap.boardSize,
+          rules: 'chinese',
+          komi: snap.komi,
+          ...initFields,
+          moves,
+          maxVisits: 200,
+          includePolicy: useHumanContext ? true : undefined,
+          includeOwnership: true,
+          includeMovesOwnership: true,
+          overrideSettings: useHumanContext ? { humanSLProfile: snap.opponentProfile } : undefined
+        });
 
-      const chosen =
-        args.coord?.toUpperCase() ??
-        evalRes.response.moveInfos.find((m) => m.move.toLowerCase() !== 'pass')?.move.toUpperCase();
+        beforeAnalysis = buildPositionAnalysisEntry({
+          board: snap.board,
+          boardHash: session.getActiveBoardHash(),
+          nextPlayer: snap.nextPlayer,
+          prevBoardHashBeforeOpponent: session.getPrevBoardHashBeforeOpponent(),
+          lastMoveCoord: snap.lastMove?.coord ?? null,
+          maxVisits: 200,
+          katagoResult: evalRes
+        });
+        session.cachePositionAnalysis(beforeAnalysis, { profile: profileKey });
+      }
+
+      session.cacheTurnEvaluation(snap.turn, beforeAnalysis.summary);
+
+      const top1Move = beforeAnalysis.summary.topMoves.find(
+        (m) => m.move.toLowerCase() !== 'pass'
+      )?.move;
+      const chosen = args.coord?.toUpperCase() ?? top1Move?.toUpperCase();
 
       if (!chosen) {
         return {
@@ -314,7 +420,14 @@ export function createCoachToolRegistry(): ToolRegistry {
         };
       }
 
+      const wasTopMove = top1Move !== undefined && chosen === top1Move.toUpperCase();
       const afterSnap = session.assistPlayMoveForUser(chosen);
+      session.setAssistedMoveContext({
+        turnBefore: snap.turn,
+        playedCoord: chosen,
+        wasTopMove,
+        beforeAnalysis
+      });
 
       // Attach standard choices for Scenario 1
       collector.choices = [
@@ -328,7 +441,8 @@ export function createCoachToolRegistry(): ToolRegistry {
         data: {
           playedCoord: chosen,
           turn: afterSnap.turn,
-          topMovesBefore: beforeSummary.topMoves
+          topMovesBefore: beforeAnalysis.summary.topMoves,
+          moveOwnershipDiffs: beforeAnalysis.moveOwnershipDiffs
         }
       };
     }
@@ -364,7 +478,7 @@ export function createCoachToolRegistry(): ToolRegistry {
       let prevHash2 = session.getPrevBoardHashBeforeOpponent();
       let prevHash1 = boardToHash(board);
 
-      const validatedMoves: Array<{ player: 'B' | 'W'; coord: string }> = [];
+      const validatedMoves: Array<{ player: 'B' | 'W'; coord: string; caption?: string }> = [];
       for (const coord of args.moves) {
         const applied = tryApplyMove(board, player, coord, prevHash2);
         if (!applied.ok) {
@@ -381,6 +495,18 @@ export function createCoachToolRegistry(): ToolRegistry {
         player = opponentOf(player);
       }
 
+      // Attach deterministic per-step tactical captions for left-board stepper
+      const pvDecoded = analyzePvSequence(snap.board, snap.nextPlayer, args.moves, {
+        prevBoardHashBeforeOpponent: session.getPrevBoardHashBeforeOpponent(),
+        anchorCoord: snap.lastMove?.coord ?? null,
+        includeLocalCrops: false
+      });
+      validatedMoves.forEach((m, idx) => {
+        if (pvDecoded.steps[idx]) {
+          m.caption = pvDecoded.steps[idx].caption;
+        }
+      });
+
       const card = {
         variationId: randomUUID().slice(0, 8),
         title: args.title,
@@ -393,7 +519,11 @@ export function createCoachToolRegistry(): ToolRegistry {
 
       return {
         ok: true,
-        data: { variationId: card.variationId, moveCount: validatedMoves.length }
+        data: {
+          variationId: card.variationId,
+          moveCount: validatedMoves.length,
+          stepCaptions: pvDecoded.steps.map((s) => s.caption)
+        }
       };
     }
   });
@@ -844,22 +974,15 @@ export function createCoachToolRegistry(): ToolRegistry {
 
       const { snapshot, concept } = session.studyLoadConcept(args.conceptId, true);
 
-      // Validate and push built-in demoMoves as a clickable variation card
-      let board = cloneBoard(snapshot.board);
-      let player = snapshot.nextPlayer;
-      let prevHash2: string | null = null;
-      let prevHash1 = boardToHash(board);
-      const validatedMoves: Array<{ player: 'B' | 'W'; coord: string }> = [];
-
-      for (const coord of concept.demoMoves) {
-        const applied = tryApplyMove(board, player, coord, prevHash2);
-        if (!applied.ok) break;
-        validatedMoves.push({ player, coord });
-        board = applied.board;
-        prevHash2 = prevHash1;
-        prevHash1 = applied.boardHash;
-        player = opponentOf(player);
-      }
+      // Validate and push built-in demoMoves as a clickable variation card with per-step captions
+      const pvDecoded = analyzePvSequence(snapshot.board, snapshot.nextPlayer, concept.demoMoves, {
+        includeLocalCrops: false
+      });
+      const validatedMoves = pvDecoded.steps.map((s) => ({
+        player: s.player,
+        coord: s.coord,
+        caption: s.caption
+      }));
 
       if (validatedMoves.length > 0) {
         collector.variations.push({

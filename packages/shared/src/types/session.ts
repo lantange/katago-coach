@@ -120,7 +120,8 @@ export const VariationCardSchema = z.object({
   moves: z.array(
     z.object({
       player: StoneColorSchema,
-      coord: MoveCoordSchema
+      coord: MoveCoordSchema,
+      caption: z.string().optional()
     })
   ),
   description: z.string().optional()

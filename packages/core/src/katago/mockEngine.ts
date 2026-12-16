@@ -345,6 +345,11 @@ export class MockKataGoEngine implements KataGoEngine {
         req.allowMoves,
         3
       );
+      let moveOwnership: number[] | undefined;
+      if (req.includeMovesOwnership) {
+        const applied = tryApplyMove(board, currentPlayer, move, prevHashBeforeOpponent);
+        moveOwnership = this.computeFallbackOwnership(applied.ok ? applied.board : board);
+      }
       return {
         move,
         order: idx,
@@ -353,7 +358,8 @@ export class MockKataGoEngine implements KataGoEngine {
         scoreLead,
         prior: Number((0.45 / (idx + 1)).toFixed(4)),
         humanPrior: Number((0.35 / (idx + 1)).toFixed(4)),
-        pv
+        pv,
+        ...(moveOwnership ? { ownership: moveOwnership } : {})
       };
     });
 
@@ -371,30 +377,7 @@ export class MockKataGoEngine implements KataGoEngine {
     };
 
     if (req.includeOwnership) {
-      // Influence diffusion fallback so empty territory near stones renders smoothly offline
-      const ownership = new Array<number>(boardSize * boardSize).fill(0);
-      const stones: Array<{ row: number; col: number; sign: number }> = [];
-      for (let r = 0; r < boardSize; r++) {
-        for (let c = 0; c < boardSize; c++) {
-          const cell = board[r][c];
-          if (cell === 'B') stones.push({ row: r, col: c, sign: 1 });
-          else if (cell === 'W') stones.push({ row: r, col: c, sign: -1 });
-        }
-      }
-      for (let r = 0; r < boardSize; r++) {
-        for (let c = 0; c < boardSize; c++) {
-          let influence = 0;
-          for (const s of stones) {
-            const dist = Math.abs(r - s.row) + Math.abs(c - s.col);
-            if (dist <= 3) {
-              influence += s.sign / (dist + 1);
-            }
-          }
-          const clamped = Math.max(-0.95, Math.min(0.95, Math.tanh(influence * 0.9)));
-          ownership[pointToFlatIndex({ row: r, col: c }, boardSize)] = Number(clamped.toFixed(4));
-        }
-      }
-      response.ownership = ownership;
+      response.ownership = this.computeFallbackOwnership(board);
     }
 
     if (req.includePolicy) {
@@ -414,6 +397,33 @@ export class MockKataGoEngine implements KataGoEngine {
     }
 
     return response;
+  }
+
+  private computeFallbackOwnership(board: ReturnType<typeof createEmptyBoard>): number[] {
+    const boardSize = board.length as BoardSize;
+    const ownership = new Array<number>(boardSize * boardSize).fill(0);
+    const stones: Array<{ row: number; col: number; sign: number }> = [];
+    for (let r = 0; r < boardSize; r++) {
+      for (let c = 0; c < boardSize; c++) {
+        const cell = board[r][c];
+        if (cell === 'B') stones.push({ row: r, col: c, sign: 1 });
+        else if (cell === 'W') stones.push({ row: r, col: c, sign: -1 });
+      }
+    }
+    for (let r = 0; r < boardSize; r++) {
+      for (let c = 0; c < boardSize; c++) {
+        let influence = 0;
+        for (const s of stones) {
+          const dist = Math.abs(r - s.row) + Math.abs(c - s.col);
+          if (dist <= 3) {
+            influence += s.sign / (dist + 1);
+          }
+        }
+        const clamped = Math.max(-0.95, Math.min(0.95, Math.tanh(influence * 0.9)));
+        ownership[pointToFlatIndex({ row: r, col: c }, boardSize)] = Number(clamped.toFixed(4));
+      }
+    }
+    return ownership;
   }
 
   private buildMockPv(

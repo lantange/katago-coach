@@ -34,6 +34,31 @@ export interface OwnershipReport {
   whiteTerritoryCount: number;
 }
 
+export interface MoveOwnershipZoneShift {
+  zone: string;
+  bestMean: number;
+  altMean: number;
+  /** Positive means altMove gains territory for mover, negative means altMove loses territory */
+  deltaForMover: number;
+}
+
+export interface MoveOwnershipFlippedStone {
+  coord: string;
+  color: StoneColor;
+  bestOwnership: number;
+  altOwnership: number;
+  effect: 'becomes_dead_in_alt' | 'becomes_alive_in_alt';
+}
+
+export interface MoveOwnershipDiff {
+  bestMove: string;
+  altMove: string;
+  scoreDeltaForMover: number;
+  topZoneShifts: MoveOwnershipZoneShift[];
+  flippedStones: MoveOwnershipFlippedStone[];
+  summary: string;
+}
+
 export interface LocalPolicyCandidate {
   coord: string;
   rawPrior: number;
@@ -163,6 +188,136 @@ export function summarizeOwnershipByZone(
     deadStones,
     blackTerritoryCount,
     whiteTerritoryCount
+  };
+}
+
+/**
+ * Compare per-move ownership arrays (`includeMovesOwnership: true`) between the best move
+ * and an alternative candidate (e.g. Top 1 vs Top 2/3) to attribute score differences to
+ * concrete territory zones and dead/alive stone flips.
+ */
+export function compareMoveOwnerships(
+  board: CellState[][],
+  mover: StoneColor,
+  best: { move: string; scoreLead: number; ownership: number[] },
+  alt: { move: string; scoreLead: number; ownership: number[] }
+): MoveOwnershipDiff | null {
+  const boardSize = board.length as BoardSize;
+  const expectedLen = boardSize * boardSize;
+  if (best.ownership.length !== expectedLen || alt.ownership.length !== expectedLen) {
+    return null;
+  }
+
+  const sign = mover === 'B' ? 1 : -1;
+  const scoreDeltaForMover = computeScoreDeltaForMover(mover, best.scoreLead, alt.scoreLead);
+
+  const bestSums = Array.from({ length: 3 }, () => [0, 0, 0]);
+  const altSums = Array.from({ length: 3 }, () => [0, 0, 0]);
+  const counts = Array.from({ length: 3 }, () => [0, 0, 0]);
+  const flippedStones: MoveOwnershipFlippedStone[] = [];
+
+  for (let row = 0; row < boardSize; row++) {
+    const zr = Math.min(2, Math.floor((row * 3) / boardSize));
+    for (let col = 0; col < boardSize; col++) {
+      const zc = Math.min(2, Math.floor((col * 3) / boardSize));
+      const idx = pointToFlatIndex({ row, col }, boardSize);
+      const bOwn = best.ownership[idx];
+      const aOwn = alt.ownership[idx];
+
+      bestSums[zr][zc] += bOwn;
+      altSums[zr][zc] += aOwn;
+      counts[zr][zc] += 1;
+
+      const stone = board[row][col];
+      if (stone !== null) {
+        const stoneSign = stone === 'B' ? 1 : -1;
+        const bFriend = stoneSign * bOwn;
+        const aFriend = stoneSign * aOwn;
+        // Alive under best (>= 0.25) -> dead under alt (<= -0.5)
+        if (bFriend >= 0.25 && aFriend <= -0.5) {
+          flippedStones.push({
+            coord: pointToGtp({ row, col }, boardSize),
+            color: stone,
+            bestOwnership: Number(bOwn.toFixed(2)),
+            altOwnership: Number(aOwn.toFixed(2)),
+            effect: 'becomes_dead_in_alt'
+          });
+        } else if (bFriend <= -0.5 && aFriend >= 0.25) {
+          flippedStones.push({
+            coord: pointToGtp({ row, col }, boardSize),
+            color: stone,
+            bestOwnership: Number(bOwn.toFixed(2)),
+            altOwnership: Number(aOwn.toFixed(2)),
+            effect: 'becomes_alive_in_alt'
+          });
+        }
+      }
+    }
+  }
+
+  const zoneShifts: MoveOwnershipZoneShift[] = [];
+  for (let zr = 0; zr < 3; zr++) {
+    for (let zc = 0; zc < 3; zc++) {
+      const n = counts[zr][zc] || 1;
+      const bestMean = Number((bestSums[zr][zc] / n).toFixed(2));
+      const altMean = Number((altSums[zr][zc] / n).toFixed(2));
+      const deltaForMover = Number((sign * (altMean - bestMean)).toFixed(2));
+      if (Math.abs(deltaForMover) >= 0.08) {
+        zoneShifts.push({
+          zone: ZONE_NAMES[zr][zc],
+          bestMean,
+          altMean,
+          deltaForMover
+        });
+      }
+    }
+  }
+  zoneShifts.sort((a, b) => Math.abs(b.deltaForMover) - Math.abs(a.deltaForMover));
+  const topZoneShifts = zoneShifts.slice(0, 2);
+
+  // Prioritize biggest ownership swing for flipped stones
+  flippedStones.sort(
+    (a, b) => Math.abs(b.altOwnership - b.bestOwnership) - Math.abs(a.altOwnership - a.bestOwnership)
+  );
+  const topFlipped = flippedStones.slice(0, 6);
+
+  const parts: string[] = [];
+  if (topFlipped.length > 0) {
+    const deadInAlt = topFlipped.filter((f) => f.effect === 'becomes_dead_in_alt');
+    const aliveInAlt = topFlipped.filter((f) => f.effect === 'becomes_alive_in_alt');
+    if (deadInAlt.length > 0) {
+      parts.push(
+        `改走 ${alt.move} 会使 ${deadInAlt.map((d) => `${d.color === 'B' ? '黑' : '白'}${d.coord}`).join('、')} 由活转死`
+      );
+    }
+    if (aliveInAlt.length > 0) {
+      parts.push(
+        `改走 ${alt.move} 会使 ${aliveInAlt.map((d) => `${d.color === 'B' ? '黑' : '白'}${d.coord}`).join('、')} 死活反转`
+      );
+    }
+  }
+  if (topZoneShifts.length > 0) {
+    const shiftText = topZoneShifts
+      .map(
+        (z) =>
+          `${z.zone}归属均值变化 ${z.deltaForMover >= 0 ? '+' : ''}${z.deltaForMover.toFixed(2)}`
+      )
+      .join('，');
+    parts.push(shiftText);
+  }
+
+  const summary =
+    parts.length > 0
+      ? `对比一选 ${best.move} 与备选 ${alt.move}（目差 ${scoreDeltaForMover >= 0 ? '+' : ''}${scoreDeltaForMover} 目）：${parts.join('；')}。`
+      : `对比一选 ${best.move} 与备选 ${alt.move}（目差 ${scoreDeltaForMover >= 0 ? '+' : ''}${scoreDeltaForMover} 目）：各区域归属差异较平缓。`;
+
+  return {
+    bestMove: best.move,
+    altMove: alt.move,
+    scoreDeltaForMover,
+    topZoneShifts,
+    flippedStones: topFlipped,
+    summary
   };
 }
 

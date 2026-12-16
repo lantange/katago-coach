@@ -22,6 +22,7 @@ export const KataGoAnalysisRequestSchema = z.object({
   moves: z.array(KataGoMoveTupleSchema),
   maxVisits: z.number().int().min(1).optional(),
   includeOwnership: z.boolean().optional(),
+  includeMovesOwnership: z.boolean().optional(),
   includePolicy: z.boolean().optional(),
   allowMoves: z.array(KataGoAllowMoveSpecSchema).optional(),
   analyzeTurns: z.array(z.number().int().min(0)).optional(),
@@ -38,7 +39,8 @@ export const KataGoMoveInfoSchema = z
     scoreLead: z.number(),
     prior: z.number(),
     humanPrior: z.number().optional(),
-    pv: z.array(z.string())
+    pv: z.array(z.string()),
+    ownership: z.array(z.number()).optional()
   })
   .passthrough();
 export type KataGoMoveInfo = z.infer<typeof KataGoMoveInfoSchema>;

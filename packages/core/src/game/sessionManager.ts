@@ -5,6 +5,7 @@ import type {
   BoardAnnotation,
   BoardMode,
   BoardSize,
+  CellState,
   ChatMessage,
   DeadStoneInfo,
   GameResult,
@@ -42,14 +43,20 @@ import {
   type KataGoEngine
 } from '../katago/types.js';
 import {
+  compareMoveOwnerships,
   extractDeadStones,
   getHumanSamplingTemperature,
   sampleHumanMoveFromPolicy,
   scoreLeadToGameResult,
   summarizeOwnershipByZone,
   toPositionEvalSummary,
+  type MoveOwnershipDiff,
   type OwnershipReport
 } from '../analyzer/featureExtractor.js';
+import {
+  analyzePvSequence,
+  type PvAnalysisResult
+} from '../analyzer/pvAnalyzer.js';
 import {
   inferLocalRegion,
   isCoordInRegion
@@ -161,6 +168,85 @@ interface CachedHeatmapEntry {
   deadStones: DeadStoneInfo[];
 }
 
+export interface PositionAnalysisCacheEntry {
+  boardHash: string;
+  maxVisits: number;
+  summary: PositionEvalSummary;
+  ownershipReport: OwnershipReport | null;
+  moveOwnershipDiffs: MoveOwnershipDiff[];
+  topPvAnalyses: Array<{ move: string; analysis: PvAnalysisResult }>;
+}
+
+export interface AssistedMoveCacheContext {
+  turnBefore: number;
+  playedCoord: string;
+  wasTopMove: boolean;
+  beforeAnalysis: PositionAnalysisCacheEntry;
+}
+
+export function buildPositionAnalysisEntry(options: {
+  board: CellState[][];
+  boardHash: string;
+  nextPlayer: StoneColor;
+  prevBoardHashBeforeOpponent: string | null;
+  lastMoveCoord: string | null;
+  maxVisits: number;
+  katagoResult: Awaited<ReturnType<KataGoEngine['analyze']>>;
+}): PositionAnalysisCacheEntry {
+  const { board, boardHash, nextPlayer, prevBoardHashBeforeOpponent, lastMoveCoord, maxVisits, katagoResult } =
+    options;
+  const boardSize = board.length;
+  const summary = toPositionEvalSummary(katagoResult);
+
+  const ownershipReport =
+    katagoResult.response.ownership &&
+    katagoResult.response.ownership.length === boardSize * boardSize
+      ? summarizeOwnershipByZone(board, katagoResult.response.ownership)
+      : null;
+
+  // Compare Top 1 vs Top 2 / Top 3 per-move ownership when includeMovesOwnership is available
+  const moveOwnershipDiffs: MoveOwnershipDiff[] = [];
+  const infos = katagoResult.response.moveInfos;
+  const bestInfo = infos[0];
+  if (bestInfo?.ownership && bestInfo.ownership.length === boardSize * boardSize) {
+    for (const altInfo of infos.slice(1, 3)) {
+      if (!altInfo?.ownership || altInfo.ownership.length !== boardSize * boardSize) continue;
+      const diff = compareMoveOwnerships(
+        board,
+        nextPlayer,
+        { move: bestInfo.move, scoreLead: bestInfo.scoreLead, ownership: bestInfo.ownership },
+        { move: altInfo.move, scoreLead: altInfo.scoreLead, ownership: altInfo.ownership }
+      );
+      if (diff) {
+        moveOwnershipDiffs.push(diff);
+      }
+    }
+  }
+
+  // Decode Top 2 PVs deterministically (Top 1 includes bounded local ASCII crops; Top 2 events only for compactness)
+  const topPvAnalyses: Array<{ move: string; analysis: PvAnalysisResult }> = [];
+  for (let i = 0; i < Math.min(2, summary.topMoves.length); i++) {
+    const m = summary.topMoves[i];
+    if (!m.pv || m.pv.length === 0) continue;
+    const pvCoords = m.pv.slice(0, 8).map((c) => (c.toLowerCase() === 'pass' ? 'pass' : c.toUpperCase()));
+    const analysis = analyzePvSequence(board, nextPlayer, pvCoords, {
+      prevBoardHashBeforeOpponent,
+      anchorCoord: lastMoveCoord,
+      includeLocalCrops: i === 0
+    });
+    topPvAnalyses.push({ move: m.move, analysis });
+  }
+
+  return {
+    boardHash,
+    maxVisits,
+    summary,
+    ownershipReport,
+    moveOwnershipDiffs,
+    topPvAnalyses
+  };
+}
+
 function generateGameId(boardSize: BoardSize): string {
   const now = new Date();
   const pad = (n: number) => String(n).padStart(2, '0');
@@ -241,6 +327,10 @@ export class GameSessionManager extends EventEmitter {
   private heatmapLoading = false;
   private heatmapCache = new Map<string, CachedHeatmapEntry>();
 
+  // M2.1.5: Position-level KataGo evaluation cache (boardHash-keyed) + assisted move snapshot
+  private analysisCache = new Map<string, PositionAnalysisCacheEntry>();
+  private assistedMoveContext: AssistedMoveCacheContext | null = null;
+
   // Persistent Match Slot
   private gameId: string;
   private createdAt: string;
@@ -316,6 +406,68 @@ export class GameSessionManager extends EventEmitter {
 
   private getHeatmapCacheKey(tree: GameTree, komi: number): string {
     return `${tree.boardSize}:${tree.current.boardHash}:${tree.nextPlayer}:${komi}`;
+  }
+
+  private getAnalysisCacheKey(extra?: { localRegion?: LocalRegion | null; profile?: string }): string {
+    const activeTree = this.getActiveTree();
+    const activeKomi = this.getActiveKomi();
+    const region =
+      extra?.localRegion !== undefined
+        ? extra.localRegion
+        : this.workspaceMode === 'match' && this.boardMode === 'local_trial'
+          ? this.localRegion
+          : null;
+    const regionKey = region
+      ? `${region.minRow},${region.maxRow},${region.minCol},${region.maxCol}`
+      : 'full';
+    const profileKey = extra?.profile ?? '';
+    return `${activeTree.boardSize}:${activeTree.current.boardHash}:${activeTree.nextPlayer}:${activeKomi}:${regionKey}:${profileKey}`;
+  }
+
+  getActiveBoardHash(): string {
+    return this.getActiveTree().current.boardHash;
+  }
+
+  getCachedPositionAnalysis(options?: {
+    minVisits?: number;
+    localRegion?: LocalRegion | null;
+    profile?: string;
+  }): PositionAnalysisCacheEntry | null {
+    const key = this.getAnalysisCacheKey({
+      localRegion: options?.localRegion,
+      profile: options?.profile
+    });
+    const entry = this.analysisCache.get(key);
+    if (!entry) return null;
+    if (options?.minVisits !== undefined && entry.maxVisits < options.minVisits) {
+      return null;
+    }
+    return entry;
+  }
+
+  cachePositionAnalysis(
+    entry: PositionAnalysisCacheEntry,
+    options?: { localRegion?: LocalRegion | null; profile?: string }
+  ): void {
+    const key = this.getAnalysisCacheKey({
+      localRegion: options?.localRegion,
+      profile: options?.profile
+    });
+    if (this.analysisCache.size >= 64) {
+      const oldestKey = this.analysisCache.keys().next().value;
+      if (oldestKey !== undefined) {
+        this.analysisCache.delete(oldestKey);
+      }
+    }
+    this.analysisCache.set(key, entry);
+  }
+
+  getAssistedMoveContext(): AssistedMoveCacheContext | null {
+    return this.assistedMoveContext;
+  }
+
+  setAssistedMoveContext(ctx: AssistedMoveCacheContext | null): void {
+    this.assistedMoveContext = ctx;
   }
 
   private isActiveHeatmapEnabled(): boolean {
@@ -791,6 +943,7 @@ export class GameSessionManager extends EventEmitter {
     }
 
     this.annotations = [];
+    this.assistedMoveContext = null;
     this.hasUnsavedChanges = true;
     this.controlState = 'AI_THINKING';
     this.emitState();
@@ -820,6 +973,7 @@ export class GameSessionManager extends EventEmitter {
     }
 
     this.annotations = [];
+    this.assistedMoveContext = null;
     this.hasUnsavedChanges = true;
 
     if (this.tree.isDoublePass()) {
@@ -861,6 +1015,7 @@ export class GameSessionManager extends EventEmitter {
     }
 
     this.annotations = [];
+    this.assistedMoveContext = null;
     this.hasUnsavedChanges = true;
     this.emitState();
     this.scheduleHeatmapRefresh();
@@ -979,6 +1134,7 @@ export class GameSessionManager extends EventEmitter {
     this.generationId++;
     this.workspaceMode = 'match';
     this.studyCtx = null;
+    this.assistedMoveContext = null;
     this.matchHeatmapEnabled = false;
     this.heatmapLoading = false;
     this.gameId = generateGameId(options.boardSize);
@@ -1030,6 +1186,7 @@ export class GameSessionManager extends EventEmitter {
     this.generationId++;
     this.workspaceMode = 'match';
     this.studyCtx = null;
+    this.assistedMoveContext = null;
     this.matchHeatmapEnabled = false;
     this.heatmapLoading = false;
     this.gameId = saved.meta.gameId;
@@ -1372,32 +1529,61 @@ export class GameSessionManager extends EventEmitter {
       throw new SessionError('ILLEGAL_MOVE', validated.message);
     }
 
-    const initStones = study.tree.initialStones;
-    const result = await this.katagoEngine.analyze({
-      id: `study_eval_t${study.tree.turn}_${Date.now()}`,
-      boardXSize: study.tree.boardSize,
-      boardYSize: study.tree.boardSize,
-      rules: 'chinese',
-      komi: study.komi,
-      initialStones:
-        initStones.length > 0
-          ? initStones.map((s) => [s.player, s.coord] as ['B' | 'W', string])
-          : undefined,
-      initialPlayer:
-        initStones.length > 0 || study.tree.initialPlayer === 'W'
-          ? study.tree.initialPlayer
-          : undefined,
-      moves: study.tree.moves.map((m) => [m.player, m.coord]),
-      maxVisits: 200,
-      includeOwnership: study.heatmapEnabled ? true : undefined
-    });
+    let entry = this.getCachedPositionAnalysis({ minVisits: 200 });
+    if (!entry) {
+      const initStones = study.tree.initialStones;
+      const result = await this.katagoEngine.analyze({
+        id: `study_eval_t${study.tree.turn}_${Date.now()}`,
+        boardXSize: study.tree.boardSize,
+        boardYSize: study.tree.boardSize,
+        rules: 'chinese',
+        komi: study.komi,
+        initialStones:
+          initStones.length > 0
+            ? initStones.map((s) => [s.player, s.coord] as ['B' | 'W', string])
+            : undefined,
+        initialPlayer:
+          initStones.length > 0 || study.tree.initialPlayer === 'W'
+            ? study.tree.initialPlayer
+            : undefined,
+        moves: study.tree.moves.map((m) => [m.player, m.coord]),
+        maxVisits: 200,
+        includeOwnership: true,
+        includeMovesOwnership: true
+      });
 
-    const summary = toPositionEvalSummary(result);
-    study.evaluation = summary;
-    study.cachedTurnEvals.set(study.tree.turn, summary);
-    if (result.response.ownership) {
-      this.storeHeatmapOwnership(study.tree, study.komi, result.response.ownership);
+      entry = buildPositionAnalysisEntry({
+        board: study.tree.current.board,
+        boardHash: study.tree.current.boardHash,
+        nextPlayer: study.tree.nextPlayer,
+        prevBoardHashBeforeOpponent: study.tree.getPrevBoardHashBeforeOpponent(),
+        lastMoveCoord: study.tree.current.move?.coord ?? null,
+        maxVisits: 200,
+        katagoResult: result
+      });
+      this.cachePositionAnalysis(entry);
+      if (result.response.ownership) {
+        this.storeHeatmapOwnership(study.tree, study.komi, result.response.ownership);
+      }
     }
+
+    study.evaluation = entry.summary;
+    study.cachedTurnEvals.set(study.tree.turn, entry.summary);
+
+    // Visualize Top 3 recommended moves directly on the whiteboard (1=green, 2=blue, 3=amber)
+    const rankColors: Array<'green' | 'blue' | 'amber'> = ['green', 'blue', 'amber'];
+    const topAnnotations: BoardAnnotation[] = [];
+    entry.summary.topMoves.slice(0, 3).forEach((m, idx) => {
+      if (m.move.toLowerCase() === 'pass') return;
+      topAnnotations.push({
+        coord: m.move.toUpperCase(),
+        kind: 'label',
+        color: rankColors[idx] ?? 'amber',
+        text: String(idx + 1)
+      });
+    });
+    study.annotations = topAnnotations;
+
     this.emitState();
     return this.getSnapshot();
   }
@@ -1676,12 +1862,14 @@ export class GameSessionManager extends EventEmitter {
       if (options?.onPendingAiTurn === 'undo_assisted_move') {
         this.tree.rollback(1);
         this.annotations = [];
+        this.assistedMoveContext = null;
         this.controlState = 'USER_PLAYING';
         this.emitState();
         this.scheduleHeatmapRefresh();
         return this.getSnapshot();
       }
       if (options?.onPendingAiTurn === 'let_ai_play') {
+        this.assistedMoveContext = null;
         this.controlState = 'AI_THINKING';
         this.emitState();
         await this.triggerAiTurn();
