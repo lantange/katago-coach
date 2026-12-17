@@ -1041,5 +1041,45 @@ export function createCoachToolRegistry(): ToolRegistry {
     }
   });
 
+  // 14. import_sgf_content (M2.2: Import standard FF[4] SGF into study replay whiteboard)
+  registry.register({
+    name: 'import_sgf_content',
+    description:
+      '当用户在对话中直接粘贴 SGF 棋谱文本（以 "(;" 开头）时调用，解析 SGF 并挂起当前实战、切入临时白板打谱模式。',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        sgfContent: {
+          type: Type.STRING,
+          description: '完整的 SGF 棋谱文本（以 "(;" 开头）'
+        }
+      },
+      required: ['sgfContent']
+    },
+    schema: z.object({
+      sgfContent: z.string().min(1)
+    }),
+    execute: async (args, { session }) => {
+      try {
+        const { snapshot, meta } = session.importSgfToStudy(args.sgfContent, true);
+        return {
+          ok: true,
+          data: {
+            boardSize: snapshot.boardSize,
+            komi: snapshot.komi,
+            initialStonesCount: snapshot.initialStones.length,
+            meta,
+            suspendedMatch: snapshot.suspendedMatch
+          }
+        };
+      } catch (err) {
+        return {
+          ok: false,
+          error: err instanceof Error ? err.message : String(err)
+        };
+      }
+    }
+  });
+
   return registry;
 }

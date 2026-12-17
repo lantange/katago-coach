@@ -115,6 +115,23 @@ export const ClientMessageSchema = z.discriminatedUnion('type', [
   z.object({
     type: z.literal('USER_TOGGLE_HEATMAP'),
     enabled: z.boolean()
+  }),
+  // M2.2: Standard SGF import, export, and study replay navigation
+  z.object({
+    type: z.literal('USER_IMPORT_SGF'),
+    sgfContent: z.string().min(1)
+  }),
+  z.object({
+    type: z.literal('USER_EXPORT_SGF')
+  }),
+  z.object({
+    type: z.literal('USER_SGF_STEP'),
+    step: z.number().int().min(0).optional(),
+    delta: z.number().int().optional()
+  }),
+  z.object({
+    type: z.literal('USER_SGF_SELECT_BRANCH'),
+    branchIndex: z.number().int().min(0)
   })
 ]);
 export type ClientMessage = z.infer<typeof ClientMessageSchema>;
@@ -132,6 +149,11 @@ export type ServerMessage =
       type: 'SAVE_SUCCESS';
       gameId: string;
       updatedAt: string;
+    }
+  | {
+      type: 'SGF_EXPORT';
+      filename: string;
+      sgfContent: string;
     }
   | {
       type: 'AGENT_TOOL_STATUS';

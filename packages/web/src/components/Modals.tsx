@@ -711,3 +711,126 @@ export const KataGoBackendModal: React.FC<{
     </div>
   );
 };
+
+const SAMPLE_SGF = `(;FF[4]GM[1]SZ[19]KM[7.5]GN[星位点三三示例谱]PB[黑方]PW[白方]
+;B[pd]C[黑棋星位开局]
+(;W[qc]C[主线：白棋点三三]
+;B[qd]C[黑棋外挡]
+;W[pc]C[白棋爬]
+;B[od]C[黑棋长]
+;W[ob]C[白棋二路爬过])
+(;W[qf]C[分支：白棋小飞挂]
+;B[nd]C[黑棋一间高拆]
+;W[rd]C[白棋点三三]))`;
+
+export const ImportSgfModal: React.FC<{
+  onImport: (sgfContent: string) => void;
+  onClose: () => void;
+}> = ({ onImport, onClose }) => {
+  const [sgfText, setSgfText] = useState('');
+  const [fileName, setFileName] = useState<string | null>(null);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  const handleFile = (file: File) => {
+    setErrorMsg(null);
+    if (file.size > 512 * 1024) {
+      setErrorMsg(`文件过大（${Math.ceil(file.size / 1024)} KB），最大支持 512 KB`);
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = () => {
+      setSgfText(String(reader.result ?? ''));
+      setFileName(file.name);
+    };
+    reader.onerror = () => {
+      setErrorMsg('读取文件失败');
+    };
+    reader.readAsText(file, 'utf-8');
+  };
+
+  const handleSubmit = () => {
+    const trimmed = sgfText.trim();
+    if (!trimmed) {
+      setErrorMsg('请先选择 .sgf 文件或粘贴 SGF 棋谱文本');
+      return;
+    }
+    onImport(trimmed);
+    onClose();
+  };
+
+  return (
+    <div className="modal-backdrop">
+      <div className="modal-card modal-card-wide">
+        <h3>导入 SGF 棋谱（FF[4]）</h3>
+        <p className="modal-desc">
+          导入后将在临时白板打谱模式打开，支持步进浏览、分支切换、开启热力图或从任意手数开战（不影响后台挂起的实战）。
+        </p>
+
+        <div className="form-group">
+          <div style={{ display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' }}>
+            <label className="btn" style={{ cursor: 'pointer' }}>
+              选择 .sgf 文件
+              <input
+                type="file"
+                accept=".sgf,.txt"
+                style={{ display: 'none' }}
+                onChange={(e) => {
+                  const file = e.target.files?.[0];
+                  if (file) handleFile(file);
+                }}
+              />
+            </label>
+            <button
+              type="button"
+              className="btn"
+              onClick={() => {
+                setSgfText(SAMPLE_SGF);
+                setFileName('星位点三三示例谱.sgf');
+                setErrorMsg(null);
+              }}
+            >
+              填入多分支示例谱
+            </button>
+            {fileName && <span className="muted-text">已加载：{fileName}</span>}
+          </div>
+        </div>
+
+        <div className="form-group">
+          <label>或直接粘贴 SGF 文本：</label>
+          <textarea
+            rows={8}
+            value={sgfText}
+            onChange={(e) => {
+              setSgfText(e.target.value);
+              setErrorMsg(null);
+            }}
+            placeholder="(;FF[4]GM[1]SZ[19]KM[7.5];B[pd];W[dd]...)"
+            style={{
+              width: '100%',
+              boxSizing: 'border-box',
+              fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace',
+              fontSize: '12px',
+              padding: '8px 10px',
+              borderRadius: '6px',
+              border: '1px solid #d1d5db',
+              background: '#ffffff',
+              color: '#111827',
+              resize: 'vertical'
+            }}
+          />
+        </div>
+
+        {errorMsg && <div className="modal-error-banner">{errorMsg}</div>}
+
+        <div className="modal-actions">
+          <button className="btn btn-primary" onClick={handleSubmit}>
+            导入并打开打谱
+          </button>
+          <button className="btn" onClick={onClose}>
+            取消
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+};

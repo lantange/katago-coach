@@ -11,6 +11,7 @@ import { GoBoard } from './components/GoBoard';
 import { ChatPanel } from './components/ChatPanel';
 import {
   ConceptDemoModal,
+  ImportSgfModal,
   KataGoBackendModal,
   LoadGameModal,
   NewGameModal,
@@ -29,6 +30,7 @@ type ModalFlow =
   | { type: 'start_from_study'; forceDiscardUnsaved: boolean }
   | { type: 'concepts' }
   | { type: 'backend' }
+  | { type: 'import_sgf' }
   | { type: 'pass_confirm' };
 
 export const App: React.FC = () => {
@@ -71,7 +73,11 @@ export const App: React.FC = () => {
     studyAnalyze,
     studyLoadConcept,
     startMatchFromStudy,
-    toggleHeatmap
+    toggleHeatmap,
+    importSgf,
+    exportSgf,
+    sgfStep,
+    sgfSelectBranch
   } = useGameStore();
 
   const [modal, setModal] = useState<ModalFlow>(null);
@@ -339,6 +345,22 @@ export const App: React.FC = () => {
               {heatmapEnabled ? '关闭热力图' : '领地热力图'}
             </button>
 
+            <button
+              className="btn"
+              onClick={() => setModal({ type: 'import_sgf' })}
+              title="导入标准 .sgf 棋谱并在白板打谱"
+            >
+              导入 SGF
+            </button>
+
+            <button
+              className="btn"
+              onClick={exportSgf}
+              title="将当前对局或白板局面导出为标准 .sgf 文件"
+            >
+              导出 SGF
+            </button>
+
             {!isStudyMode ? (
               <>
                 <button
@@ -416,6 +438,97 @@ export const App: React.FC = () => {
         </div>
 
         {/* Bottom action bar (mode-aware) */}
+        {isStudyMode && state.studyState?.sgfMeta && (
+          <div className="sgf-replay-bar">
+            <div className="sgf-replay-row">
+              <div className="sgf-replay-meta">
+                <strong>{state.studyState.sgfMeta.title || 'SGF 打谱'}</strong>
+                {(state.studyState.sgfMeta.playerBlack || state.studyState.sgfMeta.playerWhite) && (
+                  <span className="muted-text">
+                    {state.studyState.sgfMeta.playerBlack || '黑'}
+                    {state.studyState.sgfMeta.blackRank ? `(${state.studyState.sgfMeta.blackRank})` : ''}
+                    {' vs '}
+                    {state.studyState.sgfMeta.playerWhite || '白'}
+                    {state.studyState.sgfMeta.whiteRank ? `(${state.studyState.sgfMeta.whiteRank})` : ''}
+                    {state.studyState.sgfMeta.result ? ` · ${state.studyState.sgfMeta.result}` : ''}
+                  </span>
+                )}
+              </div>
+
+              <div className="sgf-replay-controls">
+                <button
+                  className="btn btn-xs"
+                  disabled={state.studyState.sgfMeta.currentStep === 0}
+                  onClick={() => sgfStep({ step: 0 })}
+                  title="回到首手"
+                >
+                  ⏮
+                </button>
+                <button
+                  className="btn btn-xs"
+                  disabled={state.studyState.sgfMeta.currentStep === 0}
+                  onClick={() => sgfStep({ delta: -1 })}
+                  title="上一手"
+                >
+                  ◀
+                </button>
+                <input
+                  type="range"
+                  min={0}
+                  max={state.studyState.sgfMeta.totalSteps}
+                  value={state.studyState.sgfMeta.currentStep}
+                  onChange={(e) => sgfStep({ step: Number(e.target.value) })}
+                  className="sgf-replay-slider"
+                />
+                <button
+                  className="btn btn-xs"
+                  disabled={
+                    state.studyState.sgfMeta.currentStep >= state.studyState.sgfMeta.totalSteps
+                  }
+                  onClick={() => sgfStep({ delta: 1 })}
+                  title="下一手"
+                >
+                  ▶
+                </button>
+                <button
+                  className="btn btn-xs"
+                  disabled={
+                    state.studyState.sgfMeta.currentStep >= state.studyState.sgfMeta.totalSteps
+                  }
+                  onClick={() => sgfStep({ step: state.studyState!.sgfMeta!.totalSteps })}
+                  title="跳至末手"
+                >
+                  ⏭
+                </button>
+                <span className="sgf-step-badge">
+                  {state.studyState.sgfMeta.currentStep} / {state.studyState.sgfMeta.totalSteps}
+                </span>
+              </div>
+            </div>
+
+            {state.studyState.sgfMeta.branches.length > 1 && (
+              <div className="sgf-branches-row">
+                <span className="muted-text">分支选择：</span>
+                {state.studyState.sgfMeta.branches.map((b) => (
+                  <button
+                    key={b.index}
+                    className={`btn btn-xs ${b.index === 0 ? 'btn-primary' : ''}`}
+                    onClick={() => sgfSelectBranch(b.index)}
+                    title={b.comment || b.label}
+                  >
+                    {b.label}
+                    {b.moveCoord ? ` (${b.player === 'B' ? '黑' : '白'} ${b.moveCoord})` : ''}
+                  </button>
+                ))}
+              </div>
+            )}
+
+            {state.studyState.sgfMeta.currentComment && (
+              <div className="sgf-comment-box">{state.studyState.sgfMeta.currentComment}</div>
+            )}
+          </div>
+        )}
+
         {!isStudyMode ? (
           <footer className="bottom-bar">
             <button
@@ -621,6 +734,13 @@ export const App: React.FC = () => {
           backend={backendStatus}
           onRefreshBackend={refreshBackendStatus}
           onSuccessToast={(msg) => showToast('info', msg)}
+          onClose={() => setModal(null)}
+        />
+      )}
+
+      {modal?.type === 'import_sgf' && (
+        <ImportSgfModal
+          onImport={(sgfContent) => importSgf(sgfContent)}
           onClose={() => setModal(null)}
         />
       )}

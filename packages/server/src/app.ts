@@ -725,6 +725,24 @@ export async function createServer(options: CreateServerOptions = {}): Promise<S
           case 'USER_TOGGLE_HEATMAP':
             await session.toggleHeatmap(msg.enabled);
             break;
+          case 'USER_IMPORT_SGF':
+            session.importSgfToStudy(msg.sgfContent, false);
+            break;
+          case 'USER_EXPORT_SGF': {
+            const exported = session.exportCurrentSgf();
+            sendJson(socket, {
+              type: 'SGF_EXPORT',
+              filename: exported.filename,
+              sgfContent: exported.sgfContent
+            });
+            break;
+          }
+          case 'USER_SGF_STEP':
+            session.sgfStep({ step: msg.step, delta: msg.delta });
+            break;
+          case 'USER_SGF_SELECT_BRANCH':
+            session.sgfSelectBranch(msg.branchIndex);
+            break;
         }
       } catch (err: unknown) {
         if (err instanceof SessionError) {

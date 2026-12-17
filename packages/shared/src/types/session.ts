@@ -50,11 +50,37 @@ export type StudySubMode = z.infer<typeof StudySubModeSchema>;
 export const StudyBrushSchema = z.enum(['B', 'W', 'erase']);
 export type StudyBrush = z.infer<typeof StudyBrushSchema>;
 
+export const SgfBranchOptionSchema = z.object({
+  index: z.number().int().min(0),
+  label: z.string(),
+  moveCoord: z.string().optional(),
+  player: StoneColorSchema.optional(),
+  comment: z.string().optional()
+});
+export type SgfBranchOption = z.infer<typeof SgfBranchOptionSchema>;
+
+export const SgfReplayMetaSchema = z.object({
+  title: z.string().optional(),
+  playerBlack: z.string().optional(),
+  playerWhite: z.string().optional(),
+  blackRank: z.string().optional(),
+  whiteRank: z.string().optional(),
+  result: z.string().optional(),
+  date: z.string().optional(),
+  hasBranches: z.boolean(),
+  currentStep: z.number().int().min(0),
+  totalSteps: z.number().int().min(0),
+  currentComment: z.string().optional(),
+  branches: z.array(SgfBranchOptionSchema)
+});
+export type SgfReplayMeta = z.infer<typeof SgfReplayMetaSchema>;
+
 export const StudyStateSchema = z.object({
   subMode: StudySubModeSchema,
   brush: StudyBrushSchema,
   conceptId: z.string().optional(),
-  conceptTitle: z.string().optional()
+  conceptTitle: z.string().optional(),
+  sgfMeta: SgfReplayMetaSchema.optional()
 });
 export type StudyState = z.infer<typeof StudyStateSchema>;
 

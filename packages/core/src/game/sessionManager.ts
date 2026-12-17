@@ -1,8 +1,9 @@
 import { EventEmitter } from 'node:events';
 import { randomUUID } from 'node:crypto';
-import type {
-  AgentChoice,
-  BoardAnnotation,
+import {
+  getOpponentProfileLabel,
+  type AgentChoice,
+  type BoardAnnotation,
   BoardMode,
   BoardSize,
   CellState,
@@ -19,6 +20,7 @@ import type {
   SavedGameMeta,
   SessionControlState,
   SessionStateSnapshot,
+  SgfReplayMeta,
   StoneColor,
   StudyBrush,
   StudyState,
@@ -62,6 +64,17 @@ import {
   isCoordInRegion
 } from '../analyzer/localRegion.js';
 import { getConceptDemoById } from '../teaching/conceptDemos.js';
+import {
+  buildGameTreeFromSgfPath,
+  buildSgfReplayMeta,
+  buildSgfReplayState,
+  getNodeAtPath,
+  parseSgf,
+  serializeGameToSgf,
+  serializeSgfDocument,
+  SgfParseError,
+  type SgfReplayState
+} from '../sgf/index.js';
 
 export type SessionErrorCode =
   | 'BOARD_LOCKED'
@@ -161,6 +174,7 @@ interface EphemeralStudyContext {
   heatmapEnabled: boolean;
   conceptId?: string;
   conceptTitle?: string;
+  sgfReplay?: SgfReplayState;
 }
 
 interface CachedHeatmapEntry {
@@ -573,7 +587,8 @@ export class GameSessionManager extends EventEmitter {
         subMode: study.subMode,
         brush: study.brush,
         conceptId: study.conceptId,
-        conceptTitle: study.conceptTitle
+        conceptTitle: study.conceptTitle,
+        sgfMeta: study.sgfReplay ? buildSgfReplayMeta(study.sgfReplay) : undefined
       };
       return {
         workspaceMode: 'study',
@@ -930,7 +945,31 @@ export class GameSessionManager extends EventEmitter {
       if (!outcome.ok) {
         throw new SessionError('ILLEGAL_MOVE', outcome.message);
       }
-      this.studyCtx.annotations = [];
+      if (this.studyCtx.sgfReplay) {
+        const currNode = getNodeAtPath(
+          this.studyCtx.sgfReplay.doc.root,
+          this.studyCtx.sgfReplay.path
+        );
+        const playedPlayer = outcome.node.move?.player;
+        const matchIdx = currNode.children.findIndex(
+          (c) =>
+            c.move &&
+            c.move.player === playedPlayer &&
+            c.move.coord.toUpperCase() === coord.toUpperCase()
+        );
+        if (matchIdx >= 0) {
+          this.studyCtx.sgfReplay.path.push(matchIdx);
+          const nextNode = currNode.children[matchIdx];
+          this.studyCtx.annotations = nextNode.annotations
+            ? nextNode.annotations.map((a) => ({ ...a }))
+            : [];
+        } else {
+          this.studyCtx.sgfReplay = undefined;
+          this.studyCtx.annotations = [];
+        }
+      } else {
+        this.studyCtx.annotations = [];
+      }
       this.studyCtx.evaluation = null;
       this.emitState();
       this.scheduleHeatmapRefresh();
@@ -1010,7 +1049,18 @@ export class GameSessionManager extends EventEmitter {
       if (!ok) {
         throw new SessionError('CANNOT_UNDO', '回退失败');
       }
-      this.studyCtx.annotations = [];
+      if (this.studyCtx.sgfReplay && this.studyCtx.sgfReplay.path.length > 0) {
+        this.studyCtx.sgfReplay.path.pop();
+        const currNode = getNodeAtPath(
+          this.studyCtx.sgfReplay.doc.root,
+          this.studyCtx.sgfReplay.path
+        );
+        this.studyCtx.annotations = currNode.annotations
+          ? currNode.annotations.map((a) => ({ ...a }))
+          : [];
+      } else {
+        this.studyCtx.annotations = [];
+      }
       this.studyCtx.evaluation = null;
       this.emitState();
       this.scheduleHeatmapRefresh();
@@ -1369,6 +1419,7 @@ export class GameSessionManager extends EventEmitter {
         allowZeroLibertySetup: true
       });
       study.cachedTurnEvals.clear();
+      study.sgfReplay = undefined;
     }
 
     study.subMode = subMode;
@@ -1389,6 +1440,7 @@ export class GameSessionManager extends EventEmitter {
     }
     study.subMode = 'setup';
     study.brush = brush;
+    study.sgfReplay = undefined;
     this.emitState();
     return this.getSnapshot();
   }
@@ -1433,6 +1485,7 @@ export class GameSessionManager extends EventEmitter {
     study.cachedTurnEvals.clear();
     study.conceptId = undefined;
     study.conceptTitle = undefined;
+    study.sgfReplay = undefined;
     this.emitState();
     this.scheduleHeatmapRefresh();
     return this.getSnapshot();
@@ -1457,6 +1510,7 @@ export class GameSessionManager extends EventEmitter {
     study.cachedTurnEvals.clear();
     study.conceptId = undefined;
     study.conceptTitle = undefined;
+    study.sgfReplay = undefined;
     this.emitState();
     this.scheduleHeatmapRefresh();
     return this.getSnapshot();
@@ -1464,8 +1518,15 @@ export class GameSessionManager extends EventEmitter {
 
   studyResetToBase(): SessionStateSnapshot {
     const study = this.assertInStudy(true);
-    study.tree.resetToBase();
-    study.annotations = [];
+    if (study.sgfReplay) {
+      study.sgfReplay.path = [];
+      const rebuilt = buildGameTreeFromSgfPath(study.sgfReplay.doc, []);
+      study.tree = rebuilt.tree;
+      study.annotations = rebuilt.annotations;
+    } else {
+      study.tree.resetToBase();
+      study.annotations = [];
+    }
     study.evaluation = null;
     this.emitState();
     this.scheduleHeatmapRefresh();
@@ -1523,6 +1584,166 @@ export class GameSessionManager extends EventEmitter {
       fromAgent
     });
     return { snapshot, concept };
+  }
+
+  importSgfToStudy(
+    sgfContent: string,
+    fromAgent = false
+  ): { snapshot: SessionStateSnapshot; meta: SgfReplayMeta } {
+    let doc;
+    try {
+      doc = parseSgf(sgfContent);
+    } catch (err) {
+      if (err instanceof SgfParseError) {
+        throw new SessionError('ILLEGAL_MOVE', err.message);
+      }
+      throw new SessionError('ILLEGAL_MOVE', err instanceof Error ? err.message : String(err));
+    }
+
+    const sgfReplay = buildSgfReplayState(doc);
+    const rebuilt = buildGameTreeFromSgfPath(doc, []);
+
+    this.enterStudyMode({
+      boardSize: doc.info.boardSize,
+      initialStones: rebuilt.tree.initialStones,
+      initialPlayer: rebuilt.tree.initialPlayer,
+      komi: doc.info.komi,
+      annotations: rebuilt.annotations,
+      subMode: 'explore',
+      fromAgent
+    });
+
+    if (this.studyCtx) {
+      this.studyCtx.tree = rebuilt.tree;
+      this.studyCtx.sgfReplay = sgfReplay;
+      this.studyCtx.annotations = rebuilt.annotations;
+    }
+
+    const snapshot = this.getSnapshot();
+    return {
+      snapshot,
+      meta: buildSgfReplayMeta(sgfReplay)
+    };
+  }
+
+  sgfStep(options: { step?: number; delta?: number }): SessionStateSnapshot {
+    const study = this.assertInStudy(true);
+    if (!study.sgfReplay) {
+      throw new SessionError('NOT_FOUND', '当前白板未加载 SGF 棋谱');
+    }
+
+    const { doc, path } = study.sgfReplay;
+    let targetStep = path.length;
+    if (typeof options.step === 'number') {
+      targetStep = Math.max(0, options.step);
+    } else if (typeof options.delta === 'number') {
+      targetStep = Math.max(0, path.length + options.delta);
+    }
+
+    let nextPath = [...path];
+    if (targetStep < nextPath.length) {
+      nextPath = nextPath.slice(0, targetStep);
+    } else if (targetStep > nextPath.length) {
+      let curr = getNodeAtPath(doc.root, nextPath);
+      while (nextPath.length < targetStep && curr.children.length > 0) {
+        nextPath.push(0);
+        curr = curr.children[0];
+      }
+    }
+
+    study.sgfReplay.path = nextPath;
+    const rebuilt = buildGameTreeFromSgfPath(doc, nextPath);
+    study.tree = rebuilt.tree;
+    study.annotations = rebuilt.annotations;
+    study.evaluation = null;
+    this.emitState();
+    this.scheduleHeatmapRefresh();
+    return this.getSnapshot();
+  }
+
+  sgfSelectBranch(branchIndex: number): SessionStateSnapshot {
+    const study = this.assertInStudy(true);
+    if (!study.sgfReplay) {
+      throw new SessionError('NOT_FOUND', '当前白板未加载 SGF 棋谱');
+    }
+
+    const { doc, path } = study.sgfReplay;
+    const curr = getNodeAtPath(doc.root, path);
+    if (branchIndex < 0 || branchIndex >= curr.children.length) {
+      throw new SessionError('NOT_FOUND', `分支 ${branchIndex} 不存在`);
+    }
+
+    const nextPath = [...path, branchIndex];
+    study.sgfReplay.path = nextPath;
+    const rebuilt = buildGameTreeFromSgfPath(doc, nextPath);
+    study.tree = rebuilt.tree;
+    study.annotations = rebuilt.annotations;
+    study.evaluation = null;
+    this.emitState();
+    this.scheduleHeatmapRefresh();
+    return this.getSnapshot();
+  }
+
+  exportCurrentSgf(): { filename: string; sgfContent: string } {
+    const dateStr = new Date().toISOString().slice(0, 10);
+    if (this.workspaceMode === 'study' && this.studyCtx) {
+      const study = this.studyCtx;
+      if (study.sgfReplay) {
+        const title = study.sgfReplay.doc.info.gameName || 'study_sgf';
+        return {
+          filename: `${title.replace(/[^\w\u4e00-\u9fa5-]+/g, '_')}.sgf`,
+          sgfContent: serializeSgfDocument(study.sgfReplay.doc)
+        };
+      }
+      const sgfContent = serializeGameToSgf({
+        boardSize: study.tree.boardSize,
+        komi: study.komi,
+        initialStones: study.tree.initialStones,
+        initialPlayer: study.tree.initialPlayer,
+        moves: study.tree.moves,
+        gameName: study.conceptTitle || '白板研究',
+        date: dateStr,
+        rootAnnotations: study.annotations
+      });
+      return {
+        filename: `katago_coach_study_${study.tree.boardSize}x${study.tree.boardSize}_${dateStr}.sgf`,
+        sgfContent
+      };
+    }
+
+    const userLabel = '学员';
+    const rankLabel = getOpponentProfileLabel(this.opponentProfile);
+    const aiLabel = `KataGo (${rankLabel})`;
+    let resultStr: string | undefined;
+    if (this.gameResult) {
+      if (this.gameResult.winner === 'Draw') {
+        resultStr = '0';
+      } else if (this.gameResult.reason === 'resign') {
+        resultStr = `${this.gameResult.winner}+R`;
+      } else if (typeof this.gameResult.scoreLead === 'number') {
+        resultStr = `${this.gameResult.winner}+${Math.abs(this.gameResult.scoreLead).toFixed(1)}`;
+      } else {
+        resultStr = `${this.gameResult.winner}+`;
+      }
+    }
+    const sgfContent = serializeGameToSgf({
+      boardSize: this.tree.boardSize,
+      komi: this.komi,
+      initialStones: this.tree.initialStones,
+      initialPlayer: this.tree.initialPlayer,
+      moves: this.tree.moves,
+      gameName: `KataGo-Coach ${this.tree.boardSize}×${this.tree.boardSize}`,
+      playerBlack: this.userColor === 'B' ? userLabel : aiLabel,
+      playerWhite: this.userColor === 'W' ? userLabel : aiLabel,
+      blackRank: this.userColor === 'B' ? undefined : rankLabel,
+      whiteRank: this.userColor === 'W' ? undefined : rankLabel,
+      result: resultStr,
+      date: dateStr
+    });
+    return {
+      filename: `${this.gameId}.sgf`,
+      sgfContent
+    };
   }
 
   async studyAnalyzePosition(): Promise<SessionStateSnapshot> {

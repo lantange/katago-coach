@@ -81,6 +81,10 @@ interface GameStore {
     forceDiscardUnsaved?: boolean;
   }) => void;
   toggleHeatmap: (enabled: boolean) => void;
+  importSgf: (sgfContent: string) => void;
+  exportSgf: () => void;
+  sgfStep: (options: { step?: number; delta?: number }) => void;
+  sgfSelectBranch: (branchIndex: number) => void;
 }
 
 let socket: WebSocket | null = null;
@@ -188,6 +192,21 @@ export const useGameStore = create<GameStore>((set, get) => ({
           case 'SAVE_SUCCESS':
             get().showToast('info', '对局与对话已保存到本地');
             break;
+          case 'SGF_EXPORT': {
+            const blob = new Blob([msg.sgfContent], {
+              type: 'application/x-go-sgf;charset=utf-8'
+            });
+            const url = URL.createObjectURL(blob);
+            const a = document.createElement('a');
+            a.href = url;
+            a.download = msg.filename;
+            document.body.appendChild(a);
+            a.click();
+            document.body.removeChild(a);
+            URL.revokeObjectURL(url);
+            get().showToast('info', `已导出 ${msg.filename}`);
+            break;
+          }
           case 'ERROR':
             set({ isSubmitting: false });
             get().showToast('error', msg.message);
@@ -266,5 +285,11 @@ export const useGameStore = create<GameStore>((set, get) => ({
       komi: options.komi,
       forceDiscardUnsaved: options.forceDiscardUnsaved
     }),
-  toggleHeatmap: (enabled) => get().send({ type: 'USER_TOGGLE_HEATMAP', enabled })
+  toggleHeatmap: (enabled) => get().send({ type: 'USER_TOGGLE_HEATMAP', enabled }),
+  importSgf: (sgfContent) => get().send({ type: 'USER_IMPORT_SGF', sgfContent }),
+  exportSgf: () => get().send({ type: 'USER_EXPORT_SGF' }),
+  sgfStep: (options) =>
+    get().send({ type: 'USER_SGF_STEP', step: options.step, delta: options.delta }),
+  sgfSelectBranch: (branchIndex) =>
+    get().send({ type: 'USER_SGF_SELECT_BRANCH', branchIndex })
 }));

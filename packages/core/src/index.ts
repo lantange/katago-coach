@@ -13,6 +13,7 @@ export * from './analyzer/featureExtractor.js';
 export * from './analyzer/localRegion.js';
 export * from './analyzer/pvAnalyzer.js';
 export * from './teaching/conceptDemos.js';
+export * from './sgf/index.js';
 export * from './tools/registry.js';
 export * from './tools/coachTools.js';
 export * from './agent/geminiClient.js';
