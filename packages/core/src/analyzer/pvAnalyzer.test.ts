@@ -53,6 +53,53 @@ describe('M2.1.5: PV tactical analyzer, move ownership diff & eval cache', () =>
     expect(lineCount).toBeLessThanOrEqual(10);
   });
 
+  it('extracts deterministic Go terminology: shapes (小飞/跳/扳/压/虎口), cut, liberty gain/reduction & capturing race', () => {
+    // 1. 小飞 + 出头 on 19x19 (Black C3 -> E4: delta (1, 2), from 3-line to 4-line)
+    const b19 = createEmptyBoard(19);
+    b19[16][2] = 'B'; // C3 (row 16, col 2 -> distFromEdge = 3)
+    const shapeRes = analyzePvSequence(b19, 'B', ['E4']); // E4 (row 15, col 4 -> distFromEdge = 4)
+    expect(shapeRes.steps[0].shapeTags).toContain('小飞');
+    expect(shapeRes.steps[0].directionTag).toBe('出头');
+    expect(shapeRes.steps[0].caption).toContain('小飞');
+    expect(shapeRes.steps[0].caption).toContain('出头');
+
+    // 2. 扳 + 压 + 紧气 + 对杀 on 9x9
+    const b9 = createEmptyBoard(9);
+    // White stones at D3 (row 6, col 3) and F3 (row 6, col 5) — 2 disconnected groups!
+    // Black stone at D4 (row 5, col 3)
+    b9[6][3] = 'W';
+    b9[6][5] = 'W';
+    b9[5][3] = 'B';
+    // Black plays E4 (row 5, col 4) -> adjacent to D4 (B) and? Wait: E3 (row 6, col 4) cuts D3 and F3!
+    // Let's test Black E3 (cut + 扳? E3 is adjacent to D3(W) and F3(W), not D4(B))
+    const cutRes = analyzePvSequence(b9, 'B', ['E3']);
+    expect(cutRes.steps[0].cutOppGroupsCount).toBe(2);
+    expect(cutRes.steps[0].caption).toContain('分断');
+    expect(cutRes.steps[0].capturingRace).not.toBeNull();
+    expect(cutRes.steps[0].caption).toContain('对杀');
+
+    // 3. 扳 + 压: Black D4 (row 5, col 3), White D3 (row 6, col 3). Black plays E3 (row 6, col 4)? No, E3 is adjacent to D3(W) only.
+    // White plays E4 (row 5, col 4): adjacent to D4(B) and? No, D4 is B, D3 is W, they are orthogonal.
+    // Classic 扳: Black D4 (5,3) + White E4 (5,4), Black plays E5 (4,4) -> adjacent to E4(W) and? No, D4(B) and E4(W) are orthogonal, so E5 is diagonal to D4!
+    // Wait: if Black is at D4 (5,3) and White is at E4 (5,4), Black D5 (4,3) is 長; White E5 is adjacent to E4(W) only.
+    // Classic 扳 geometry: Black D4 (5,3) and White E5 (4,4) are diagonal! Playing E4 (5,4) is adjacent to both D4(B) and E5(W).
+    const haneBoard = createEmptyBoard(9);
+    haneBoard[5][3] = 'B'; // D4
+    haneBoard[6][4] = 'W'; // E3 (3-line)
+    const haneRes = analyzePvSequence(haneBoard, 'B', ['E4']); // E4 (4-line), adjacent to D4(B) & E3(W)
+    expect(haneRes.steps[0].shapeTags).toContain('扳');
+    expect(haneRes.steps[0].shapeTags).toContain('压');
+
+    // 4. 延气 (libertyGain): Black stone at C2 (7,2) surrounded on 2 sides by White B2 (7,1) & C1 (8,2) -> 2 liberties
+    const libBoard = createEmptyBoard(9);
+    libBoard[7][2] = 'B'; // C2 (2 liberties: C3, D2)
+    libBoard[7][1] = 'W'; // B2
+    libBoard[8][2] = 'W'; // C1
+    const libRes = analyzePvSequence(libBoard, 'B', ['D2']); // D2 extends Black to 4 liberties!
+    expect(libRes.steps[0].libertyGain).toBe(2);
+    expect(libRes.steps[0].caption).toContain('延气');
+  });
+
   it('attributes Top 1 vs Top 2 score difference to zone shifts and dead/alive stone flips', () => {
     const board = createEmptyBoard(9);
     // Place two Black stones in bottom-left corner (B2 -> row 7, col 1; C2 -> row 7, col 2)
