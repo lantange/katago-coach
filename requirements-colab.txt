@@ -1,0 +1,5 @@
+# Optional Python dependencies for Google Colab GPU KataGo backend
+# Install with: pip install -r requirements-colab.txt
+google-colab-cli>=0.8.1
+# File-based keyring backend for headless Linux environments without GNOME Keyring
+keyrings.alt>=5.0.0

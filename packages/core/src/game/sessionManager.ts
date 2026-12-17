@@ -337,7 +337,7 @@ export class GameSessionManager extends EventEmitter {
   private tree: GameTree;
   private userColor: StoneColor;
   private opponentProfile: OpponentProfile;
-  private readonly hasHumanModel: boolean;
+  private hasHumanModel: boolean;
   private komi: number;
   private controlState: SessionControlState;
   private boardMode: BoardMode = 'normal_play';
@@ -649,6 +649,14 @@ export class GameSessionManager extends EventEmitter {
       permissions: this.getPermissions(),
       chatMessages: this.chatMessages.map((m) => ({ ...m }))
     };
+  }
+
+  setHasHumanModel(enabled: boolean): void {
+    this.hasHumanModel = enabled;
+    if (!enabled && this.opponentProfile !== 'superhuman') {
+      this.opponentProfile = 'superhuman';
+    }
+    this.emitState();
   }
 
   setOpponentProfile(profile: OpponentProfile): SessionStateSnapshot {

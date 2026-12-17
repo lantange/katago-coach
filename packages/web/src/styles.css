@@ -793,3 +793,124 @@ body {
   font-weight: 600;
   vertical-align: middle;
 }
+
+/* KataGo Backend Switcher & Colab Modal */
+.btn-backend {
+  font-weight: 600;
+}
+
+.btn-backend.backend-colab-ok {
+  border-color: #10b981;
+  background: #ecfdf5;
+  color: #065f46;
+}
+
+.btn-backend.backend-colab-warn {
+  border-color: #f59e0b;
+  background: #fffbeb;
+  color: #92400e;
+}
+
+.modal-input {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 8px 10px;
+  border: 1px solid #d1d5db;
+  border-radius: 6px;
+  font-size: 13px;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+.backend-panel {
+  margin-top: 8px;
+}
+
+.colab-check-box {
+  border: 1px solid #e5e7eb;
+  border-radius: 8px;
+  padding: 12px;
+  background: #f9fafb;
+}
+
+.colab-check-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  margin-bottom: 8px;
+}
+
+.btn-sm {
+  padding: 4px 10px;
+  font-size: 12px;
+}
+
+.colab-check-list {
+  list-style: none;
+  padding: 0;
+  margin: 0 0 8px 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 13px;
+}
+
+.colab-check-summary {
+  font-size: 13px;
+  padding: 6px 10px;
+  border-radius: 6px;
+}
+
+.colab-check-summary.ok {
+  background: #ecfdf5;
+  color: #065f46;
+}
+
+.colab-check-summary.warn {
+  background: #fff7ed;
+  color: #9a3412;
+}
+
+.backend-status-banner {
+  margin-top: 10px;
+  padding: 8px 12px;
+  border-radius: 6px;
+  font-size: 13px;
+  word-break: break-all;
+}
+
+.backend-status-banner.info {
+  background: #eff6ff;
+  border: 1px solid #bfdbfe;
+  color: #1e40af;
+}
+
+.backend-status-banner.success {
+  background: #ecfdf5;
+  border: 1px solid #10b981;
+  color: #065f46;
+  font-weight: 600;
+}
+
+.backend-status-banner.error {
+  background: #fef2f2;
+  border: 1px solid #fecaca;
+  color: #991b1b;
+}
+
+.colab-browser-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin: 8px 0;
+}
+
+.colab-open-link {
+  text-decoration: none;
+  display: inline-flex;
+  align-items: center;
+  border-color: #6366f1;
+  color: #3730a3;
+  background: #eef2ff;
+  font-weight: 600;
+}

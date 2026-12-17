@@ -66,7 +66,8 @@ cp config/coach.config.example.json config/coach.config.json
     "binaryPath": "katago",
     "mainModelPath": "/你的路径/kata1-b18c384nbt-xxxx.bin.gz",
     "humanModelPath": "/你的路径/b18c384nbt-humanv0.bin.gz",
-    "configPath": "./config/analysis.cfg"
+    "configPath": "./config/analysis.cfg",
+    "remoteUrl": ""
   },
   "llm": {
     "provider": "gemini",
@@ -85,13 +86,34 @@ cp config/coach.config.example.json config/coach.config.json
 ```
 
 关键字段说明：
-- `katago.mode`：`"real"` 启用本机真实 KataGo；`"mock"` 使用离线测试数据。
+- `katago.mode`：`"real"` 启用本机真实 KataGo；`"colab"` 连接 Google Colab GPU 远程 KataGo；`"mock"` 使用离线测试数据。
+- `katago.remoteUrl`：`mode` 为 `"colab"` 时指向 Cloudflare Tunnel 地址（可通过 `pnpm colab:setup` 或网页端一键部署自动写入）。
 - `katago.binaryPath`：`katago` 已在 `PATH` 中填 `"katago"`，否则填可执行文件绝对路径（如 `C:/katago/katago.exe`）。
 - `katago.configPath`：默认使用项目内置的 [config/analysis.cfg](./config/analysis.cfg)（已强制配置 `reportAnalysisWinratesAs = BLACK` 以保证黑棋视角一致）。低配或纯 CPU 机器可适当调小其中的 `numSearchThreadsPerAnalysisThread`。
 - `llm.apiKey`：填入在 Google AI Studio 申请的 Gemini API Key（默认模型 `gemini-3.8-flash`）。
 - `llm.proxy`：需要代理时填写本地代理地址（如 `"http://127.0.0.1:7897"`）；**不需要代理时留空 `""` 或删掉该字段即直连**。
 
-### 6. 启动与退出服务
+### 6. 使用 Google Colab GPU 后端（可选，无本地显卡推荐）
+若本机没有独立显卡，可通过 Google Colab 免费 T4 GPU + Cloudflare Tunnel 运行 KataGo 双模型（主干 `b18c384nbt` + 人类拟人模型 `b18c384nbt-humanv0`）：
+
+1. **安装 Python 依赖**（已记录在 [requirements-colab.txt](./requirements-colab.txt)）：
+   ```bash
+   pip install -r requirements-colab.txt
+   ```
+   *(无桌面 Linux 服务器若提示无法访问 OS Keyring，可配置 `~/.config/python_keyring/keyringrc.cfg` 使用 `default-keyring=keyrings.alt.file.PlaintextKeyring`。授权 Token 保存在 `~/.local/share/python_keyring/`，不会进入 Git 仓库。)*
+2. **完成 Google 账号授权**：
+   ```bash
+   colab sessions
+   ```
+3. **检查环境并一键部署**（两种方式任选）：
+   - **命令行**：运行 `pnpm colab:check` 检查环境，运行 `pnpm colab:setup` 自动申请 T4 GPU、部署双模型与 Cloudflare Tunnel、验证连通性并写入 `config/coach.config.json`。
+   - **网页端**：启动 `pnpm dev` 后点击顶部「**引擎**」按钮，在「Google Colab GPU 后端」选项卡中完成环境检查并点击「部署并启用 Colab 后端」（服务处于 `colab` 模式时会自动每 4 分钟发送心跳保活，并提供浏览器查看 Colab 实例链接）。
+4. **用完释放资源**：
+   ```bash
+   colab stop -s katago-gpu
+   ```
+
+### 7. 启动与退出服务
 ```bash
 pnpm dev
 ```

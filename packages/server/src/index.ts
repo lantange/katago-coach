@@ -15,7 +15,7 @@ const config = resolveConfigPaths(rawConfig, workspaceRoot);
 const port = Number(process.env.PORT ?? config.server.port);
 const host = process.env.HOST ?? config.server.host;
 
-const { app } = await createServer({ config });
+const { app } = await createServer({ config, configPath, workspaceRoot });
 
 const shutdown = async () => {
   try {
@@ -44,6 +44,8 @@ try {
     console.log(
       `  KataGo: real (bin: ${config.katago.binaryPath}, model: ${config.katago.mainModelPath}${humanSuffix}, cfg: ${config.katago.configPath})`
     );
+  } else if (config.katago.mode === 'colab') {
+    console.log(`  KataGo: colab (url: ${config.katago.remoteUrl})`);
   } else {
     console.log(`  KataGo: mock (fixtures: ${config.katago.fixturesDir})`);
   }

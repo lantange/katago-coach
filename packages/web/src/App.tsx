@@ -11,12 +11,14 @@ import { GoBoard } from './components/GoBoard';
 import { ChatPanel } from './components/ChatPanel';
 import {
   ConceptDemoModal,
+  KataGoBackendModal,
   LoadGameModal,
   NewGameModal,
   PassConfirmModal,
   StartMatchFromStudyModal,
   UnsavedConfirmModal,
-  type ConceptItem
+  type ConceptItem,
+  type KataGoBackendStatus
 } from './components/Modals';
 
 type ModalFlow =
@@ -26,6 +28,7 @@ type ModalFlow =
   | { type: 'open_game'; forceDiscardUnsaved: boolean }
   | { type: 'start_from_study'; forceDiscardUnsaved: boolean }
   | { type: 'concepts' }
+  | { type: 'backend' }
   | { type: 'pass_confirm' };
 
 export const App: React.FC = () => {
@@ -73,10 +76,24 @@ export const App: React.FC = () => {
 
   const [modal, setModal] = useState<ModalFlow>(null);
   const [concepts, setConcepts] = useState<ConceptItem[]>([]);
+  const [backendStatus, setBackendStatus] = useState<KataGoBackendStatus | null>(null);
+
+  const refreshBackendStatus = React.useCallback(async () => {
+    try {
+      const res = await fetch('/api/katago/backend');
+      if (res.ok) {
+        const data = (await res.json()) as KataGoBackendStatus;
+        setBackendStatus(data);
+      }
+    } catch {
+      // Ignore fetch errors during initial connect
+    }
+  }, []);
 
   useEffect(() => {
     connect();
-  }, [connect]);
+    void refreshBackendStatus();
+  }, [connect, refreshBackendStatus]);
 
   const loadConceptsList = async () => {
     if (concepts.length === 0) {
@@ -292,6 +309,28 @@ export const App: React.FC = () => {
           </div>
 
           <div className="top-actions">
+            <button
+              className={`btn btn-backend ${
+                backendStatus?.mode === 'colab'
+                  ? backendStatus.colab.healthy
+                    ? 'backend-colab-ok'
+                    : 'backend-colab-warn'
+                  : ''
+              }`}
+              onClick={() => {
+                void refreshBackendStatus();
+                setModal({ type: 'backend' });
+              }}
+              title="切换本地 KataGo 后端或 Google Colab GPU 后端"
+            >
+              引擎：
+              {backendStatus?.mode === 'colab'
+                ? `Google Colab${backendStatus.colab.healthy ? ' ●' : ' ○'}`
+                : backendStatus?.mode === 'real'
+                  ? '本地 KataGo'
+                  : 'Mock'}
+            </button>
+
             <button
               className={`btn ${heatmapEnabled ? 'btn-active' : ''}`}
               onClick={() => toggleHeatmap(!heatmapEnabled)}
@@ -573,6 +612,15 @@ export const App: React.FC = () => {
         <LoadGameModal
           games={savedGames}
           onSelect={handleSelectSavedGame}
+          onClose={() => setModal(null)}
+        />
+      )}
+
+      {modal?.type === 'backend' && (
+        <KataGoBackendModal
+          backend={backendStatus}
+          onRefreshBackend={refreshBackendStatus}
+          onSuccessToast={(msg) => showToast('info', msg)}
           onClose={() => setModal(null)}
         />
       )}

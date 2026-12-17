@@ -11,7 +11,9 @@
     "typecheck": "pnpm -r typecheck",
     "dev:server": "pnpm --filter @katago-coach/server dev",
     "dev:web": "pnpm --filter @katago-coach/web dev",
-    "dev": "pnpm --parallel --filter @katago-coach/server --filter @katago-coach/web dev"
+    "dev": "pnpm --parallel --filter @katago-coach/server --filter @katago-coach/web dev",
+    "colab:check": "python3 scripts/setup-katago-colab.py --check-only",
+    "colab:setup": "python3 scripts/setup-katago-colab.py --write-config"
   },
   "devDependencies": {
     "@types/node": "^22.10.2",

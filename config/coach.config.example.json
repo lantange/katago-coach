@@ -5,7 +5,8 @@
     "binaryPath": "katago",
     "mainModelPath": "",
     "humanModelPath": "",
-    "configPath": "./config/analysis.cfg"
+    "configPath": "./config/analysis.cfg",
+    "remoteUrl": ""
   },
   "llm": {
     "provider": "gemini",

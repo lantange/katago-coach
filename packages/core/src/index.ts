@@ -7,6 +7,8 @@ export * from './storage/gameStorage.js';
 export * from './katago/types.js';
 export * from './katago/mockEngine.js';
 export * from './katago/realEngine.js';
+export * from './katago/remoteEngine.js';
+export * from './katago/switchableEngine.js';
 export * from './analyzer/featureExtractor.js';
 export * from './analyzer/localRegion.js';
 export * from './analyzer/pvAnalyzer.js';

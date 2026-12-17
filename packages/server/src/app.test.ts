@@ -206,4 +206,86 @@ describe('Server WebSocket integration', () => {
 
     client.ws.close();
   });
+
+  it('checks Colab preflight before deploying and switches backend on success', async () => {
+    let checkReady = false;
+    let deployCalls = 0;
+
+    const customBundle = await createServer({
+      gamesDir: tempDir,
+      fixturesDir: path.resolve(process.cwd(), 'fixtures/katago'),
+      colabOps: {
+        checkEnv: async () =>
+          checkReady
+            ? {
+                cliInstalled: true,
+                cliPath: '/usr/bin/colab',
+                authorized: true,
+                sessionActive: false,
+                ready: true,
+                message: '环境已满足'
+              }
+            : {
+                cliInstalled: true,
+                cliPath: '/usr/bin/colab',
+                authorized: false,
+                sessionActive: false,
+                ready: false,
+                message: 'colab CLI 尚未授权'
+              },
+        checkHealth: async (url) => ({
+          healthy: url.includes('test-tunnel'),
+          model: 'kata1-b18c384nbt.bin.gz',
+          hasHumanModel: true
+        }),
+        deploy: async () => {
+          deployCalls += 1;
+          return {
+            tunnelUrl: 'https://test-tunnel.trycloudflare.com',
+            output: 'TUNNEL_URL=https://test-tunnel.trycloudflare.com'
+          };
+        },
+        getSessionUrl: async () =>
+          deployCalls > 0 ? 'https://colab.research.google.com/notebooks/empty.ipynb#test' : null,
+        keepalive: async () => true
+      }
+    });
+
+    try {
+      // 1. Check fails when not authorized
+      const checkRes1 = await customBundle.app.inject({ method: 'GET', url: '/api/katago/colab/check' });
+      expect(checkRes1.statusCode).toBe(200);
+      expect(checkRes1.json()).toMatchObject({ cliInstalled: true, authorized: false, ready: false });
+
+      // 2. Deploy blocked when preflight fails
+      const deployRes1 = await customBundle.app.inject({ method: 'POST', url: '/api/katago/colab/deploy' });
+      expect(deployRes1.statusCode).toBe(400);
+      expect(deployCalls).toBe(0);
+
+      // 3. Once authorized, deploy succeeds and switches backend to colab
+      checkReady = true;
+      const deployRes2 = await customBundle.app.inject({ method: 'POST', url: '/api/katago/colab/deploy' });
+      expect(deployRes2.statusCode).toBe(200);
+      expect(deployCalls).toBe(1);
+      expect(deployRes2.json()).toMatchObject({
+        ok: true,
+        mode: 'colab',
+        remoteUrl: 'https://test-tunnel.trycloudflare.com'
+      });
+
+      const statusRes = await customBundle.app.inject({ method: 'GET', url: '/api/katago/backend' });
+      expect(statusRes.statusCode).toBe(200);
+      expect(statusRes.json()).toMatchObject({
+        mode: 'colab',
+        colab: {
+          remoteUrl: 'https://test-tunnel.trycloudflare.com',
+          colabUrl: 'https://colab.research.google.com/notebooks/empty.ipynb#test',
+          healthy: true,
+          keepaliveActive: true
+        }
+      });
+    } finally {
+      await customBundle.app.close();
+    }
+  });
 });

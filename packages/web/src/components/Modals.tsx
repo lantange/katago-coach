@@ -327,3 +327,387 @@ export const ConceptDemoModal: React.FC<{
     </div>
   </div>
 );
+
+export interface KataGoBackendStatus {
+  mode: 'mock' | 'real' | 'colab';
+  local: {
+    binaryPath: string;
+    mainModelPath: string;
+    humanModelPath: string;
+    configPath: string;
+    configured: boolean;
+  };
+  colab: {
+    remoteUrl: string;
+    colabUrl?: string | null;
+    healthy: boolean;
+    model?: string;
+    deploying: boolean;
+    keepaliveActive?: boolean;
+    lastKeepaliveAt?: string | null;
+    lastKeepaliveOk?: boolean | null;
+  };
+}
+
+export interface ColabCheckStatus {
+  cliInstalled: boolean;
+  cliPath: string | null;
+  authorized: boolean;
+  sessionActive: boolean;
+  ready: boolean;
+  message: string;
+  remoteUrl?: string;
+  colabUrl?: string | null;
+  tunnelHealthy?: boolean;
+  tunnelModel?: string;
+  deploying?: boolean;
+  keepaliveActive?: boolean;
+  lastKeepaliveAt?: string | null;
+  lastKeepaliveOk?: boolean | null;
+}
+
+export const KataGoBackendModal: React.FC<{
+  backend: KataGoBackendStatus | null;
+  onRefreshBackend: () => Promise<void>;
+  onSuccessToast: (msg: string) => void;
+  onClose: () => void;
+}> = ({ backend, onRefreshBackend, onSuccessToast, onClose }) => {
+  const [selectedTab, setSelectedTab] = useState<'local' | 'colab'>(
+    backend?.mode === 'colab' ? 'colab' : 'local'
+  );
+  const [binaryPath, setBinaryPath] = useState(backend?.local.binaryPath ?? 'katago');
+  const [mainModelPath, setMainModelPath] = useState(backend?.local.mainModelPath ?? '');
+  const [humanModelPath, setHumanModelPath] = useState(backend?.local.humanModelPath ?? '');
+  const [configPath, setConfigPath] = useState(
+    backend?.local.configPath ?? './config/analysis.cfg'
+  );
+
+  const [checking, setChecking] = useState(false);
+  const [colabCheck, setColabCheck] = useState<ColabCheckStatus | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [successMsg, setSuccessMsg] = useState<string | null>(null);
+
+  const runColabCheck = React.useCallback(async () => {
+    setChecking(true);
+    setErrorMsg(null);
+    try {
+      const res = await fetch('/api/katago/colab/check');
+      const data = (await res.json()) as ColabCheckStatus;
+      setColabCheck(data);
+    } catch (err) {
+      setErrorMsg(`环境检查请求失败：${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setChecking(false);
+    }
+  }, []);
+
+  React.useEffect(() => {
+    if (selectedTab === 'colab') {
+      void runColabCheck();
+    }
+  }, [selectedTab, runColabCheck]);
+
+  const handleSwitchLocal = async () => {
+    setBusy(true);
+    setErrorMsg(null);
+    setSuccessMsg(null);
+    try {
+      const res = await fetch('/api/katago/backend/local', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ binaryPath, mainModelPath, humanModelPath, configPath })
+      });
+      const data = (await res.json()) as { ok?: boolean; message?: string; error?: string };
+      if (!res.ok || !data.ok) {
+        setErrorMsg(data.error ?? '切换本地 KataGo 失败');
+        return;
+      }
+      await onRefreshBackend();
+      const msg = data.message ?? '已切换到本地 KataGo 后端，可以使用了！';
+      setSuccessMsg(msg);
+      onSuccessToast(msg);
+    } catch (err) {
+      setErrorMsg(`切换失败：${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleConnectExistingColab = async () => {
+    setBusy(true);
+    setErrorMsg(null);
+    setSuccessMsg(null);
+    try {
+      const res = await fetch('/api/katago/backend/colab', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ remoteUrl: colabCheck?.remoteUrl ?? backend?.colab.remoteUrl })
+      });
+      const data = (await res.json()) as { ok?: boolean; message?: string; error?: string };
+      if (!res.ok || !data.ok) {
+        setErrorMsg(data.error ?? '连接已有 Colab 隧道失败');
+        return;
+      }
+      await onRefreshBackend();
+      await runColabCheck();
+      const msg = data.message ?? '已连接到 Google Colab KataGo 后端，可以使用了！';
+      setSuccessMsg(msg);
+      onSuccessToast(msg);
+    } catch (err) {
+      setErrorMsg(`连接失败：${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleDeployColab = async () => {
+    setBusy(true);
+    setErrorMsg(null);
+    setSuccessMsg(null);
+    try {
+      const res = await fetch('/api/katago/colab/deploy', { method: 'POST' });
+      const data = (await res.json()) as {
+        ok?: boolean;
+        message?: string;
+        remoteUrl?: string;
+        error?: string;
+      };
+      if (!res.ok || !data.ok) {
+        setErrorMsg(data.error ?? 'Colab 部署失败');
+        await runColabCheck();
+        return;
+      }
+      await onRefreshBackend();
+      await runColabCheck();
+      const msg = data.message ?? 'Google Colab KataGo 后端已部署并调通，可以使用了！';
+      setSuccessMsg(`${msg}${data.remoteUrl ? `（${data.remoteUrl}）` : ''}`);
+      onSuccessToast(msg);
+    } catch (err) {
+      setErrorMsg(`部署请求失败：${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="modal-backdrop">
+      <div className="modal-card modal-wide">
+        <h3>KataGo 引擎后端设置</h3>
+        <p className="muted-text" style={{ marginTop: 0 }}>
+          当前生效：
+          <strong>
+            {backend?.mode === 'colab'
+              ? 'Google Colab GPU 后端'
+              : backend?.mode === 'real'
+                ? '本地 KataGo 后端'
+                : 'Mock 演示模式'}
+          </strong>
+        </p>
+
+        <div className="form-group">
+          <label>选择 KataGo 后端来源</label>
+          <div className="radio-row">
+            <button
+              type="button"
+              className={`pill-btn ${selectedTab === 'local' ? 'active' : ''}`}
+              disabled={busy}
+              onClick={() => {
+                setSelectedTab('local');
+                setErrorMsg(null);
+                setSuccessMsg(null);
+              }}
+            >
+              本地 KataGo 后端
+            </button>
+            <button
+              type="button"
+              className={`pill-btn ${selectedTab === 'colab' ? 'active' : ''}`}
+              disabled={busy}
+              onClick={() => {
+                setSelectedTab('colab');
+                setErrorMsg(null);
+                setSuccessMsg(null);
+              }}
+            >
+              Google Colab GPU 后端
+            </button>
+          </div>
+        </div>
+
+        {selectedTab === 'local' ? (
+          <div className="backend-panel">
+            <div className="form-group">
+              <label htmlFor="local-bin">KataGo 可执行文件路径（binaryPath）</label>
+              <input
+                id="local-bin"
+                className="modal-input"
+                value={binaryPath}
+                onChange={(e) => setBinaryPath(e.target.value)}
+                placeholder="katago"
+              />
+            </div>
+            <div className="form-group">
+              <label htmlFor="local-model">主权重模型路径（mainModelPath）</label>
+              <input
+                id="local-model"
+                className="modal-input"
+                value={mainModelPath}
+                onChange={(e) => setMainModelPath(e.target.value)}
+                placeholder="/path/to/kata1-b18c384nbt.bin.gz"
+              />
+            </div>
+            <div className="form-group">
+              <label htmlFor="local-human">Human SL 人类模型路径（可选）</label>
+              <input
+                id="local-human"
+                className="modal-input"
+                value={humanModelPath}
+                onChange={(e) => setHumanModelPath(e.target.value)}
+                placeholder="留空则仅启用超人类模式"
+              />
+            </div>
+            <div className="form-group">
+              <label htmlFor="local-cfg">分析配置文件（configPath）</label>
+              <input
+                id="local-cfg"
+                className="modal-input"
+                value={configPath}
+                onChange={(e) => setConfigPath(e.target.value)}
+                placeholder="./config/analysis.cfg"
+              />
+            </div>
+          </div>
+        ) : (
+          <div className="backend-panel">
+            <div className="colab-check-box">
+              <div className="colab-check-header">
+                <strong>环境前置检查</strong>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  disabled={checking || busy}
+                  onClick={() => void runColabCheck()}
+                >
+                  {checking ? '检查中...' : '重新检查'}
+                </button>
+              </div>
+              {checking && !colabCheck ? (
+                <div className="muted-text">正在检查 colab CLI 安装及授权状态...</div>
+              ) : colabCheck ? (
+                <ul className="colab-check-list">
+                  <li>
+                    {colabCheck.cliInstalled ? '✅' : '❌'} <strong>colab CLI 安装：</strong>
+                    {colabCheck.cliInstalled
+                      ? `已安装 (${colabCheck.cliPath})`
+                      : '未安装，请先运行 pip install google-colab-cli'}
+                  </li>
+                  <li>
+                    {colabCheck.authorized ? '✅' : '❌'} <strong>Google 账号授权：</strong>
+                    {colabCheck.authorized
+                      ? '已授权'
+                      : '未授权，请先在服务器终端运行 colab sessions 完成登录'}
+                  </li>
+                  <li>
+                    {colabCheck.tunnelHealthy ? '✅' : '⚪'} <strong>当前 Tunnel 状态：</strong>
+                    {colabCheck.tunnelHealthy
+                      ? `在线（${colabCheck.remoteUrl}）`
+                      : colabCheck.remoteUrl
+                        ? `离线或已过期（${colabCheck.remoteUrl}）`
+                        : '尚未部署'}
+                  </li>
+                  <li>
+                    {colabCheck.keepaliveActive ? '💓' : '⚪'} <strong>自动保活心跳：</strong>
+                    {colabCheck.keepaliveActive
+                      ? `运行中（每 4 分钟向 Colab 内核发送心跳${
+                          colabCheck.lastKeepaliveAt
+                            ? `，上次：${new Date(colabCheck.lastKeepaliveAt).toLocaleTimeString()} ${
+                                colabCheck.lastKeepaliveOk === false ? '失败' : '正常'
+                              }`
+                            : ''
+                        }）`
+                      : '未启动（切换到 Colab 模式后自动开启）'}
+                  </li>
+                </ul>
+              ) : null}
+              {(colabCheck?.colabUrl || backend?.colab.colabUrl) && (
+                <div className="colab-browser-row">
+                  <a
+                    className="btn btn-sm colab-open-link"
+                    href={colabCheck?.colabUrl ?? backend?.colab.colabUrl ?? '#'}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                  >
+                    在浏览器中打开 Colab 实例 ↗
+                  </a>
+                  <span className="muted-text" style={{ fontSize: 12 }}>
+                    使用同一 Google 账号打开可查看 GPU/内存占用
+                  </span>
+                </div>
+              )}
+              {colabCheck && (
+                <div
+                  className={`colab-check-summary ${colabCheck.ready ? 'ok' : 'warn'}`}
+                >
+                  {colabCheck.message}
+                </div>
+              )}
+            </div>
+
+            {busy && (
+              <div className="backend-status-banner info">
+                正在 Google Colab 上申请 GPU、部署 KataGo 与 Cloudflare Tunnel 并验证连通性（约需 20–45 秒），请稍候...
+              </div>
+            )}
+          </div>
+        )}
+
+        {errorMsg && <div className="backend-status-banner error">{errorMsg}</div>}
+        {successMsg && <div className="backend-status-banner success">{successMsg}</div>}
+
+        <div className="modal-actions">
+          {selectedTab === 'local' ? (
+            <button
+              className="btn btn-primary"
+              disabled={busy}
+              onClick={() => void handleSwitchLocal()}
+            >
+              {busy ? '切换中...' : '切换到本地 KataGo'}
+            </button>
+          ) : (
+            <>
+              {colabCheck?.tunnelHealthy && backend?.mode !== 'colab' && (
+                <button
+                  className="btn btn-primary"
+                  disabled={busy || checking}
+                  onClick={() => void handleConnectExistingColab()}
+                >
+                  直接连接已有隧道
+                </button>
+              )}
+              <button
+                className="btn btn-primary"
+                disabled={busy || checking || !colabCheck?.ready}
+                title={
+                  colabCheck?.ready
+                    ? '部署 KataGo 到 Colab GPU 并自动连接'
+                    : '请先满足上方 colab CLI 安装与授权条件'
+                }
+                onClick={() => void handleDeployColab()}
+              >
+                {busy
+                  ? '部署中...'
+                  : colabCheck?.tunnelHealthy
+                    ? '重新部署 Colab 后端'
+                    : '部署并启用 Colab 后端'}
+              </button>
+            </>
+          )}
+          <button className="btn" disabled={busy} onClick={onClose}>
+            关闭
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+};

@@ -13,12 +13,13 @@ const OptionalTrimmedString = z
 export const CoachConfigSchema = z.object({
   katago: z
     .object({
-      mode: z.enum(['mock', 'real']).default('mock'),
+      mode: z.enum(['mock', 'real', 'colab']).default('mock'),
       fixturesDir: z.string().default('./fixtures/katago'),
       binaryPath: z.string().default('katago'),
       mainModelPath: z.string().default(''),
       humanModelPath: z.string().default(''),
-      configPath: z.string().default('./config/analysis.cfg')
+      configPath: z.string().default('./config/analysis.cfg'),
+      remoteUrl: z.string().default('')
     })
     .default({}),
   llm: z

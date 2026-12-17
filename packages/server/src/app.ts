@@ -22,19 +22,43 @@ import {
   listConceptDemos,
   MockKataGoEngine,
   RealKataGoEngine,
+  RemoteKataGoEngine,
   SessionError,
+  SwitchableKataGoEngine,
   type CoachConfig,
   type KataGoEngine,
   type LlmClient
 } from '@katago-coach/core';
+import {
+  checkColabEnvironment,
+  checkColabTunnelHealth,
+  deployColabKataGo,
+  fileExists,
+  getColabSessionUrl,
+  persistKatagoConfig,
+  pingColabKeepalive,
+  type ColabEnvCheckResult,
+  type ColabDeployResult,
+  type ColabTunnelHealth
+} from './katagoBackend.js';
 
 export interface CreateServerOptions {
   gamesDir?: string;
   fixturesDir?: string;
   config?: CoachConfig;
+  configPath?: string;
+  workspaceRoot?: string;
   katagoEngine?: KataGoEngine;
   llmClient?: LlmClient;
   session?: GameSessionManager;
+  colabKeepaliveIntervalMs?: number;
+  colabOps?: {
+    checkEnv?: () => Promise<ColabEnvCheckResult>;
+    checkHealth?: (url: string) => Promise<ColabTunnelHealth>;
+    deploy?: () => Promise<ColabDeployResult>;
+    getSessionUrl?: () => Promise<string | null>;
+    keepalive?: () => Promise<boolean>;
+  };
 }
 
 export interface ServerBundle {
@@ -56,35 +80,56 @@ export async function createServer(options: CreateServerOptions = {}): Promise<S
     path.resolve(process.cwd(), 'data/games');
   const fixturesDir = options.fixturesDir ?? options.config?.katago.fixturesDir;
 
+  const workspaceRoot = options.workspaceRoot ?? process.cwd();
+  const configPath = options.configPath;
+  const backendState = {
+    mode: (options.config?.katago.mode ?? 'mock') as 'mock' | 'real' | 'colab',
+    binaryPath: options.config?.katago.binaryPath ?? 'katago',
+    mainModelPath: options.config?.katago.mainModelPath ?? '',
+    humanModelPath: options.config?.katago.humanModelPath ?? '',
+    configPath: options.config?.katago.configPath ?? path.resolve(workspaceRoot, 'config/analysis.cfg'),
+    remoteUrl: options.config?.katago.remoteUrl ?? ''
+  };
+
   const storage = new GameStorage(gamesDir);
-  let katagoEngine: KataGoEngine;
+  let initialEngine: KataGoEngine;
   let hasHumanModel = true;
   if (options.katagoEngine) {
-    katagoEngine = options.katagoEngine;
-  } else if (options.config?.katago.mode === 'real') {
-    const { binaryPath, configPath, mainModelPath, humanModelPath } = options.config.katago;
+    initialEngine = options.katagoEngine;
+  } else if (backendState.mode === 'real') {
+    const { binaryPath, configPath: kataCfg, mainModelPath, humanModelPath } = backendState;
     if (!mainModelPath) {
       throw new Error(
         'KataGo mode is set to "real" but katago.mainModelPath is empty in coach.config.json'
       );
     }
-    if (!configPath) {
+    if (!kataCfg) {
       throw new Error(
         'KataGo mode is set to "real" but katago.configPath is empty in coach.config.json'
       );
     }
     hasHumanModel = Boolean(humanModelPath && humanModelPath.trim().length > 0);
-    katagoEngine = new RealKataGoEngine({
+    initialEngine = new RealKataGoEngine({
       binaryPath: binaryPath || 'katago',
       args: buildKataGoAnalysisArgs({
-        configPath,
+        configPath: kataCfg,
         mainModelPath,
         humanModelPath
       })
     });
+  } else if (backendState.mode === 'colab') {
+    const remoteUrl = backendState.remoteUrl.trim();
+    if (!remoteUrl) {
+      throw new Error(
+        'KataGo mode is set to "colab" but katago.remoteUrl is empty in coach.config.json'
+      );
+    }
+    hasHumanModel = false;
+    initialEngine = new RemoteKataGoEngine({ baseUrl: remoteUrl });
   } else {
-    katagoEngine = new MockKataGoEngine({ fixturesDir });
+    initialEngine = new MockKataGoEngine({ fixturesDir });
   }
+  const katagoEngine = new SwitchableKataGoEngine(initialEngine);
 
   const llmClient: LlmClient | undefined =
     options.llmClient ??
@@ -138,8 +183,301 @@ export async function createServer(options: CreateServerOptions = {}): Promise<S
     });
   });
 
+  const checkColabEnv = options.colabOps?.checkEnv ?? (() => checkColabEnvironment('katago-gpu'));
+  const checkColabHealth = options.colabOps?.checkHealth ?? checkColabTunnelHealth;
+  const runColabDeploy = options.colabOps?.deploy ?? (() => deployColabKataGo(workspaceRoot, 'katago-gpu'));
+  const fetchColabUrl = options.colabOps?.getSessionUrl ?? (() => getColabSessionUrl('katago-gpu'));
+  const runColabKeepalive = options.colabOps?.keepalive ?? (() => pingColabKeepalive('katago-gpu'));
+  const keepaliveIntervalMs = options.colabKeepaliveIntervalMs ?? 4 * 60 * 1000;
+
+  let colabDeployInFlight = false;
+  let colabKeepaliveTimer: ReturnType<typeof setInterval> | null = null;
+  let colabKeepaliveInFlight = false;
+  let lastKeepaliveAt: string | null = null;
+  let lastKeepaliveOk: boolean | null = null;
+
+  const stopColabKeepalive = () => {
+    if (colabKeepaliveTimer) {
+      clearInterval(colabKeepaliveTimer);
+      colabKeepaliveTimer = null;
+    }
+  };
+
+  const syncColabKeepalive = () => {
+    if (backendState.mode === 'colab' && keepaliveIntervalMs > 0) {
+      if (!colabKeepaliveTimer) {
+        colabKeepaliveTimer = setInterval(() => {
+          if (backendState.mode !== 'colab' || colabDeployInFlight || colabKeepaliveInFlight) {
+            return;
+          }
+          colabKeepaliveInFlight = true;
+          void runColabKeepalive()
+            .then((ok) => {
+              lastKeepaliveAt = new Date().toISOString();
+              lastKeepaliveOk = ok;
+            })
+            .catch(() => {
+              lastKeepaliveAt = new Date().toISOString();
+              lastKeepaliveOk = false;
+            })
+            .finally(() => {
+              colabKeepaliveInFlight = false;
+            });
+        }, keepaliveIntervalMs);
+        colabKeepaliveTimer.unref?.();
+      }
+    } else {
+      stopColabKeepalive();
+    }
+  };
+
+  syncColabKeepalive();
+  if (backendState.mode === 'colab' && backendState.remoteUrl.trim()) {
+    void checkColabHealth(backendState.remoteUrl)
+      .then((health) => {
+        if (backendState.mode === 'colab' && health.healthy) {
+          session.setHasHumanModel(Boolean(health.hasHumanModel));
+        }
+      })
+      .catch(() => {
+        // Ignore startup probe failure
+      });
+  }
+  app.addHook('onClose', async () => {
+    stopColabKeepalive();
+  });
+
   app.get('/api/health', async () => ({ ok: true }));
   app.get('/api/concepts', async () => ({ concepts: listConceptDemos() }));
+
+  app.get('/api/katago/backend', async () => {
+    const localModelExists = await fileExists(backendState.mainModelPath);
+    const localCfgExists = await fileExists(backendState.configPath);
+    const [health, colabUrl] = await Promise.all([
+      backendState.remoteUrl
+        ? checkColabHealth(backendState.remoteUrl)
+        : Promise.resolve<ColabTunnelHealth>({ healthy: false }),
+      fetchColabUrl()
+    ]);
+
+    if (backendState.mode === 'colab' && health.healthy) {
+      session.setHasHumanModel(Boolean(health.hasHumanModel));
+    }
+
+    return {
+      mode: backendState.mode,
+      local: {
+        binaryPath: backendState.binaryPath,
+        mainModelPath: backendState.mainModelPath,
+        humanModelPath: backendState.humanModelPath,
+        configPath: backendState.configPath,
+        configured: Boolean(backendState.mainModelPath && localModelExists && localCfgExists)
+      },
+      colab: {
+        remoteUrl: backendState.remoteUrl,
+        colabUrl,
+        healthy: health.healthy,
+        model: health.model,
+        hasHumanModel: Boolean(health.hasHumanModel),
+        deploying: colabDeployInFlight,
+        keepaliveActive: Boolean(colabKeepaliveTimer),
+        lastKeepaliveAt,
+        lastKeepaliveOk
+      }
+    };
+  });
+
+  app.post<{
+    Body?: {
+      binaryPath?: string;
+      mainModelPath?: string;
+      humanModelPath?: string;
+      configPath?: string;
+    };
+  }>('/api/katago/backend/local', async (request, reply) => {
+    const body = request.body ?? {};
+    const resolvePath = (p: string) =>
+      p && !path.isAbsolute(p) ? path.resolve(workspaceRoot, p) : p;
+
+    const binaryPath = (body.binaryPath ?? backendState.binaryPath ?? 'katago').trim() || 'katago';
+    const rawMainModel = (body.mainModelPath ?? backendState.mainModelPath ?? '').trim();
+    const rawHumanModel = (body.humanModelPath ?? backendState.humanModelPath ?? '').trim();
+    const rawConfigPath = (body.configPath ?? backendState.configPath ?? './config/analysis.cfg').trim();
+
+    const mainModelPath = resolvePath(rawMainModel);
+    const humanModelPath = resolvePath(rawHumanModel);
+    const kataCfgPath = resolvePath(rawConfigPath);
+
+    if (!mainModelPath) {
+      return reply.code(400).send({
+        ok: false,
+        error: '本地 KataGo 缺少主模型路径（mainModelPath），请先填写后再切换。'
+      });
+    }
+    if (!(await fileExists(mainModelPath))) {
+      return reply.code(400).send({
+        ok: false,
+        error: `本地主模型文件不存在：${mainModelPath}`
+      });
+    }
+    if (!kataCfgPath || !(await fileExists(kataCfgPath))) {
+      return reply.code(400).send({
+        ok: false,
+        error: `本地 KataGo 配置文件不存在：${kataCfgPath}`
+      });
+    }
+
+    const nextEngine = new RealKataGoEngine({
+      binaryPath,
+      args: buildKataGoAnalysisArgs({
+        configPath: kataCfgPath,
+        mainModelPath,
+        humanModelPath: humanModelPath || undefined
+      })
+    });
+    await katagoEngine.swap(nextEngine);
+
+    backendState.mode = 'real';
+    backendState.binaryPath = binaryPath;
+    backendState.mainModelPath = mainModelPath;
+    backendState.humanModelPath = humanModelPath;
+    backendState.configPath = kataCfgPath;
+    syncColabKeepalive();
+
+    session.setHasHumanModel(Boolean(humanModelPath));
+    if (configPath) {
+      await persistKatagoConfig(configPath, workspaceRoot, {
+        mode: 'real',
+        binaryPath,
+        mainModelPath: rawMainModel,
+        humanModelPath: rawHumanModel,
+        configPath: rawConfigPath
+      });
+    }
+
+    return {
+      ok: true,
+      mode: 'real',
+      message: '已切换到本地 KataGo 后端，可以使用了！'
+    };
+  });
+
+  app.get('/api/katago/colab/check', async () => {
+    const [envCheck, health, colabUrl] = await Promise.all([
+      checkColabEnv(),
+      backendState.remoteUrl
+        ? checkColabHealth(backendState.remoteUrl)
+        : Promise.resolve<ColabTunnelHealth>({ healthy: false }),
+      fetchColabUrl()
+    ]);
+    return {
+      ...envCheck,
+      remoteUrl: backendState.remoteUrl,
+      colabUrl,
+      tunnelHealthy: health.healthy,
+      tunnelModel: health.model,
+      deploying: colabDeployInFlight,
+      keepaliveActive: Boolean(colabKeepaliveTimer),
+      lastKeepaliveAt,
+      lastKeepaliveOk
+    };
+  });
+
+  app.post<{ Body?: { remoteUrl?: string } }>('/api/katago/backend/colab', async (request, reply) => {
+    const targetUrl = (request.body?.remoteUrl ?? backendState.remoteUrl ?? '').trim().replace(/\/+$/, '');
+    if (!targetUrl) {
+      return reply.code(400).send({
+        ok: false,
+        error: '当前没有可用的 Colab Tunnel 地址，请先点击「部署并启用 Colab 后端」。'
+      });
+    }
+    const health = await checkColabHealth(targetUrl);
+    if (!health.healthy) {
+      return reply.code(400).send({
+        ok: false,
+        error: `无法连接到 Colab Tunnel（${targetUrl}）：${health.error ?? '健康检查失败'}，请重新部署。`
+      });
+    }
+
+    await katagoEngine.swap(new RemoteKataGoEngine({ baseUrl: targetUrl }));
+    backendState.mode = 'colab';
+    backendState.remoteUrl = targetUrl;
+    syncColabKeepalive();
+    session.setHasHumanModel(Boolean(health.hasHumanModel));
+    if (configPath) {
+      await persistKatagoConfig(configPath, workspaceRoot, {
+        mode: 'colab',
+        remoteUrl: targetUrl
+      });
+    }
+
+    const colabUrl = await fetchColabUrl();
+    return {
+      ok: true,
+      mode: 'colab',
+      remoteUrl: targetUrl,
+      colabUrl,
+      model: health.model,
+      message: '已连接到 Google Colab KataGo 后端，可以使用了！'
+    };
+  });
+
+  app.post('/api/katago/colab/deploy', async (_request, reply) => {
+    if (colabDeployInFlight) {
+      return reply.code(409).send({
+        ok: false,
+        error: 'Colab 后端正在部署中，请稍候...'
+      });
+    }
+
+    const envCheck = await checkColabEnv();
+    if (!envCheck.ready) {
+      return reply.code(400).send({
+        ok: false,
+        error: envCheck.message,
+        check: envCheck
+      });
+    }
+
+    colabDeployInFlight = true;
+    try {
+      const deployed = await runColabDeploy();
+      await katagoEngine.swap(new RemoteKataGoEngine({ baseUrl: deployed.tunnelUrl }));
+      backendState.mode = 'colab';
+      backendState.remoteUrl = deployed.tunnelUrl;
+      lastKeepaliveAt = new Date().toISOString();
+      lastKeepaliveOk = true;
+      syncColabKeepalive();
+      session.setHasHumanModel(false);
+      if (configPath) {
+        await persistKatagoConfig(configPath, workspaceRoot, {
+          mode: 'colab',
+          remoteUrl: deployed.tunnelUrl
+        });
+      }
+      const [health, colabUrl] = await Promise.all([
+        checkColabHealth(deployed.tunnelUrl),
+        fetchColabUrl()
+      ]);
+      session.setHasHumanModel(Boolean(health.hasHumanModel));
+      return {
+        ok: true,
+        mode: 'colab',
+        remoteUrl: deployed.tunnelUrl,
+        colabUrl,
+        model: health.model,
+        hasHumanModel: Boolean(health.hasHumanModel),
+        message: 'Google Colab KataGo 后端已部署并调通，可以使用了！'
+      };
+    } catch (err: unknown) {
+      return reply.code(500).send({
+        ok: false,
+        error: err instanceof Error ? err.message : String(err)
+      });
+    } finally {
+      colabDeployInFlight = false;
+    }
+  });
 
   app.get('/ws', { websocket: true }, (socket) => {
     clients.add(socket);
