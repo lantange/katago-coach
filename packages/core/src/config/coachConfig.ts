@@ -32,7 +32,8 @@ export const CoachConfigSchema = z.object({
     .default({}),
   storage: z
     .object({
-      gamesDir: z.string().default('./data/games')
+      gamesDir: z.string().default('./data/games'),
+      patternsDir: z.string().default('./data/patterns')
     })
     .default({}),
   server: z
@@ -84,7 +85,8 @@ export function resolveConfigPaths(config: CoachConfig, workspaceRoot: string): 
     },
     storage: {
       ...config.storage,
-      gamesDir: resolveIfRelative(config.storage.gamesDir)
+      gamesDir: resolveIfRelative(config.storage.gamesDir),
+      patternsDir: resolveIfRelative(config.storage.patternsDir)
     }
   };
 }

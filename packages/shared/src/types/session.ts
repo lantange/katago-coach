@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import type { PositionEvalSummary } from './katago.js';
+import { PatternSummarySchema } from './patterns.js';
 import {
   BoardAnnotationSchema,
   BoardSizeSchema,
@@ -78,9 +79,9 @@ export type SgfReplayMeta = z.infer<typeof SgfReplayMetaSchema>;
 export const StudyStateSchema = z.object({
   subMode: StudySubModeSchema,
   brush: StudyBrushSchema,
-  conceptId: z.string().optional(),
-  conceptTitle: z.string().optional(),
-  sgfMeta: SgfReplayMetaSchema.optional()
+  activePattern: PatternSummarySchema.optional(),
+  sgfMeta: SgfReplayMetaSchema.optional(),
+  zeroLibertyCoords: z.array(CoordStringSchema).optional()
 });
 export type StudyState = z.infer<typeof StudyStateSchema>;
 
@@ -107,9 +108,29 @@ export const HeatmapDataSchema = z.object({
 });
 export type HeatmapData = z.infer<typeof HeatmapDataSchema>;
 
+export const PredictedMoveSchema = z.object({
+  player: StoneColorSchema,
+  coord: MoveCoordSchema
+});
+export type PredictedMove = z.infer<typeof PredictedMoveSchema>;
+
+export const MovePredictionResultSchema = z.object({
+  requestId: z.string(),
+  coord: CoordStringSchema,
+  boardHash: z.string(),
+  nextPlayer: StoneColorSchema,
+  visits: z.number().int().positive(),
+  moves: z.array(PredictedMoveSchema),
+  blackWinrate: z.number().min(0).max(1),
+  blackScoreLead: z.number(),
+  cached: z.boolean().optional()
+});
+export type MovePredictionResult = z.infer<typeof MovePredictionResultSchema>;
+
 export const UIPermissionsSchema = z.object({
   canPlayMove: z.boolean(),
   canUndo: z.boolean(),
+  canRedo: z.boolean().optional(),
   canPass: z.boolean(),
   canSelectRegion: z.boolean(),
   canEditBoard: z.boolean().optional(),

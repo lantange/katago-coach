@@ -26,6 +26,17 @@ config/coach.config.json
 *.db-shm
 data/games/
 
+# Pattern library incremental artifacts (keep patterns_index.json & summary for runtime)
+data/patterns/raw_inbox/
+data/patterns/clean_sgf/
+data/patterns/features/
+data/patterns/llm_tags/
+data/patterns/dropped/
+data/patterns/clean_manifest.json
+data/patterns/clean_delta.json
+data/patterns/features_delta.json
+data/patterns/features_summary.json
+
 # Node / pnpm / TypeScript
 node_modules/
 dist/

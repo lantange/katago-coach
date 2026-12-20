@@ -181,6 +181,24 @@ export class GameTree {
     }
   }
 
+  clone(): GameTree {
+    const copy = new GameTree(this.boardSize, {
+      initialStones: this._initialStones,
+      initialPlayer: this._initialPlayer,
+      allowZeroLibertySetup: true
+    });
+    copy.nodes = this.nodes.map((n) => ({
+      turn: n.turn,
+      board: cloneBoard(n.board),
+      boardHash: n.boardHash,
+      nextPlayer: n.nextPlayer,
+      captures: { ...n.captures },
+      koPoint: n.koPoint,
+      move: n.move ? { ...n.move, captured: [...n.move.captured] } : null
+    }));
+    return copy;
+  }
+
   isDoublePass(): boolean {
     if (this.nodes.length < 3) return false;
     const last = this.nodes[this.nodes.length - 1].move;

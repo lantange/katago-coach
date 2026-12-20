@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { CoachAgent } from '../agent/coachAgent.js';
 import type { LlmClient, LlmGenerateResponse } from '../agent/geminiClient.js';
 import { MockKataGoEngine } from '../katago/mockEngine.js';
+import { PatternLibrary } from '../patterns/patternLibrary.js';
 import { GameStorage } from '../storage/gameStorage.js';
 import { createCoachToolRegistry } from '../tools/coachTools.js';
 import { CoreToolScheduler } from '../tools/registry.js';
@@ -116,6 +117,77 @@ describe('M2.1: InitialBoard, Scheme B Study Whiteboard & Ownership Heatmap', ()
     expect(restored.gameId).toBe(beforeSuspend.gameId);
   });
 
+  it('clones match GameTree into study explore mode so undo works across match moves and setup freezes as before', async () => {
+    const session = new GameSessionManager({
+      storage,
+      katagoEngine: engine,
+      boardSize: 9,
+      userColor: 'B'
+    });
+
+    await session.userPlayMove('E5'); // turn 1 (B) + AI turn 2 (W)
+    const matchSnap = session.getSnapshot();
+    expect(matchSnap.turn).toBe(2);
+
+    const studySnap = session.enterStudyMode({ copyFromMatch: true });
+    expect(studySnap.studyState?.subMode).toBe('explore');
+    expect(studySnap.turn).toBe(2);
+    expect(studySnap.permissions.canUndo).toBe(true);
+    expect(studySnap.permissions.canRedo).toBe(false);
+    expect(studySnap.lastMove?.coord).toBe(matchSnap.lastMove?.coord);
+
+    // Play a trial move in study, then undo all the way back past the copied match moves
+    const s3 = await session.userPlayMove('C3');
+    expect(s3.turn).toBe(3);
+
+    const u1 = session.userUndo();
+    expect(u1.turn).toBe(2);
+    expect(u1.permissions.canRedo).toBe(true);
+    const u2 = session.userUndo();
+    expect(u2.turn).toBe(1);
+    expect(u2.lastMove?.coord).toBe('E5');
+    expect(u2.permissions.canRedo).toBe(true);
+
+    // Redo brings back the undone moves step by step
+    const r1 = session.userRedo();
+    expect(r1.turn).toBe(2);
+    expect(r1.lastMove?.coord).toBe(matchSnap.lastMove?.coord);
+    expect(r1.permissions.canRedo).toBe(true);
+
+    const r2 = session.userRedo();
+    expect(r2.turn).toBe(3);
+    expect(r2.lastMove?.coord).toBe('C3');
+    expect(r2.permissions.canRedo).toBe(false);
+
+    // Undo and play a different branch clears redo history
+    session.userUndo();
+    expect(session.getPermissions().canRedo).toBe(true);
+    const branchSnap = await session.userPlayMove('G7');
+    expect(branchSnap.turn).toBe(3);
+    expect(branchSnap.permissions.canRedo).toBe(false);
+
+    // Reset to base preserves moves in redo stack so user can step forward again
+    const resetSnap = session.studyResetToBase();
+    expect(resetSnap.turn).toBe(0);
+    expect(resetSnap.permissions.canRedo).toBe(true);
+    const afterResetRedo = session.userRedo();
+    expect(afterResetRedo.turn).toBe(1);
+    expect(afterResetRedo.lastMove?.coord).toBe('E5');
+
+    // Switching from explore to setup freezes current board into initialStones with turn 0 and clears redo
+    const setupSnap = session.studySetSubMode('setup');
+    expect(setupSnap.studyState?.subMode).toBe('setup');
+    expect(setupSnap.turn).toBe(0);
+    expect(setupSnap.lastMove).toBeNull();
+    expect(setupSnap.initialStones).toHaveLength(1);
+    expect(setupSnap.permissions.canRedo).toBe(false);
+
+    // Original suspended match remains untouched
+    const restored = session.returnToMatch();
+    expect(restored.turn).toBe(2);
+    expect(restored.lastMove?.coord).toBe(matchSnap.lastMove?.coord);
+  });
+
   it('guards unsaved suspended match when starting a new match from study whiteboard', async () => {
     const session = new GameSessionManager({
       storage,
@@ -191,13 +263,34 @@ describe('M2.1: InitialBoard, Scheme B Study Whiteboard & Ownership Heatmap', ()
     expect(matchSnap.heatmap).toBeNull();
   });
 
-  it('migrates match user prompt to ephemeral study chat when Agent calls load_concept_demo', async () => {
+  it('migrates match user prompt to ephemeral study chat when Agent calls load_go_pattern', async () => {
     const session = new GameSessionManager({
       storage,
       katagoEngine: engine,
       boardSize: 9,
       userColor: 'B'
     });
+    const patternLibrary = PatternLibrary.fromRecords([
+      {
+        id: 'sgf_ladder_demo',
+        source_path: '01-basic-concepts/ladder.sgf',
+        category: 'basic_shape',
+        name: '基础概念：征子（扭羊头）',
+        purpose: '连续从左右两侧交替打吃吃掉对方。',
+        tags: ['基础棋形', '征子', '入门'],
+        difficulty_hint: '25k-20k',
+        board_size: 9,
+        initial_player: 'B',
+        region: 'bottom_left_corner',
+        region_type: 'corner_only',
+        has_marks: true,
+        mark_labels: [],
+        confidence: 'high',
+        teaching_points: '黑棋从 D3 打吃开始交替叫吃。',
+        clean_sgf:
+          '(;GM[1]FF[4]CA[UTF-8]SZ[9]KM[0]GN[征子]PL[B]AB[bg][ch][bf]AW[cg]C[征子];B[dg]C[黑 D3 启动征子];W[cf];B[ce];W[df])'
+      }
+    ]);
     const registry = createCoachToolRegistry();
     const scheduler = new CoreToolScheduler(registry);
 
@@ -208,8 +301,10 @@ describe('M2.1: InitialBoard, Scheme B Study Whiteboard & Ownership Heatmap', ()
         if (callCount === 1) {
           return {
             text: '',
-            functionCalls: [{ name: 'load_concept_demo', args: { conceptId: 'ladder' } }],
-            rawParts: [{ functionCall: { name: 'load_concept_demo', args: { conceptId: 'ladder' } } }]
+            functionCalls: [{ name: 'load_go_pattern', args: { patternId: 'sgf_ladder_demo' } }],
+            rawParts: [
+              { functionCall: { name: 'load_go_pattern', args: { patternId: 'sgf_ladder_demo' } } }
+            ]
           };
         }
         return {
@@ -223,6 +318,7 @@ describe('M2.1: InitialBoard, Scheme B Study Whiteboard & Ownership Heatmap', ()
     const agent = new CoachAgent({
       session,
       katagoEngine: engine,
+      patternLibrary,
       registry,
       scheduler,
       llmClient: fakeLlm
@@ -232,7 +328,7 @@ describe('M2.1: InitialBoard, Scheme B Study Whiteboard & Ownership Heatmap', ()
 
     const studySnap = session.getSnapshot();
     expect(studySnap.workspaceMode).toBe('study');
-    expect(studySnap.studyState?.conceptId).toBe('ladder');
+    expect(studySnap.studyState?.activePattern?.id).toBe('sgf_ladder_demo');
     expect(studySnap.chatMessages).toHaveLength(2);
     expect(studySnap.chatMessages[1].variations).toHaveLength(1);
     expect(studySnap.chatMessages[1].choices?.some((c) => c.action === 'return_to_match')).toBe(true);
@@ -242,5 +338,99 @@ describe('M2.1: InitialBoard, Scheme B Study Whiteboard & Ownership Heatmap', ()
     expect(matchSnap.workspaceMode).toBe('match');
     expect(matchSnap.chatMessages).toHaveLength(0);
     expect(matchSnap.hasUnsavedChanges).toBe(false);
+  });
+
+  it('predicts continuation sequence without mutating board in match and study explore modes, supports custom visits & cache, and rejects setup mode', async () => {
+    const session = new GameSessionManager({
+      storage,
+      katagoEngine: engine,
+      boardSize: 9,
+      userColor: 'B'
+    });
+
+    // 1. Match mode prediction with default visits (50)
+    const matchPred1 = await session.predictMoveContinuation({
+      requestId: 'req-1',
+      coord: 'E5'
+    });
+    expect(matchPred1.requestId).toBe('req-1');
+    expect(matchPred1.coord).toBe('E5');
+    expect(matchPred1.visits).toBe(50);
+    expect(matchPred1.cached).toBe(false);
+    expect(matchPred1.moves.length).toBeGreaterThanOrEqual(2);
+    expect(matchPred1.moves[0]).toEqual({ player: 'B', coord: 'E5' });
+    expect(matchPred1.moves[1].player).toBe('W');
+    // Match state must NOT be mutated
+    expect(session.getSnapshot().turn).toBe(0);
+    expect(session.getSnapshot().hasUnsavedChanges).toBe(false);
+
+    // 2. Cache hit for same position + coord + visits
+    const matchPred2 = await session.predictMoveContinuation({
+      requestId: 'req-2',
+      coord: 'E5',
+      maxVisits: 50
+    });
+    expect(matchPred2.cached).toBe(true);
+    expect(matchPred2.moves).toEqual(matchPred1.moves);
+
+    // 3. Different visits value bypasses old visits cache and respects custom visits
+    const matchPredCustom = await session.predictMoveContinuation({
+      requestId: 'req-3',
+      coord: 'E5',
+      maxVisits: 120
+    });
+    expect(matchPredCustom.cached).toBe(false);
+    expect(matchPredCustom.visits).toBe(120);
+
+    // 4. Study setup mode must reject prediction
+    session.enterStudyMode({ copyFromMatch: false, boardSize: 9 });
+    expect(session.getSnapshot().studyState?.subMode).toBe('setup');
+    await expect(
+      session.predictMoveContinuation({ requestId: 'req-setup', coord: 'E5' })
+    ).rejects.toThrow(SessionError);
+
+    // 5. Study explore mode supports prediction without mutating study tree
+    session.studySetSubMode('explore');
+    const studyPred = await session.predictMoveContinuation({
+      requestId: 'req-study',
+      coord: 'D4',
+      maxVisits: 80
+    });
+    expect(studyPred.coord).toBe('D4');
+    expect(studyPred.visits).toBe(80);
+    expect(studyPred.moves[0]).toEqual({ player: 'B', coord: 'D4' });
+    expect(session.getSnapshot().turn).toBe(0);
+  });
+
+  it('tracks zeroLibertyCoords in study setup and removes them cleanly on one-click cleanup', async () => {
+    const session = new GameSessionManager({
+      storage,
+      katagoEngine: engine,
+      boardSize: 9
+    });
+
+    session.enterStudyMode({ copyFromMatch: false, boardSize: 9 });
+    // Create a surrounded Black stone at A9 (0 liberties) and an alive Black stone at E5
+    session.studyEditStone('A9', 'B');
+    session.studyEditStone('B9', 'W');
+    session.studyEditStone('A8', 'W');
+    session.studyEditStone('E5', 'B');
+
+    const setupSnap = session.getSnapshot();
+    expect(setupSnap.studyState?.subMode).toBe('setup');
+    expect(setupSnap.studyState?.zeroLibertyCoords).toEqual(['A9']);
+
+    // Direct switch to explore must still reject
+    expect(() => session.studySetSubMode('explore')).toThrow(SessionError);
+
+    // One-click cleanup removes A9 and switches cleanly into explore mode
+    const cleanedSnap = session.studyRemoveZeroLibertyStones({ switchToExplore: true });
+    expect(cleanedSnap.studyState?.subMode).toBe('explore');
+    expect(cleanedSnap.studyState?.zeroLibertyCoords).toEqual([]);
+    expect(cleanedSnap.initialStones.map((s) => s.coord).sort()).toEqual(['A8', 'B9', 'E5']);
+
+    // Can now play moves freely in explore mode (even back at A9)
+    const afterPlay = await session.userPlayMove('C5');
+    expect(afterPlay.turn).toBe(1);
   });
 });

@@ -150,11 +150,16 @@ describe('Server WebSocket integration', () => {
     client.ws.close();
   });
 
-  it('supports Scheme B study whiteboard, concept demos, heatmap toggle, and lossless return to match over WS', async () => {
-    const conceptsRes = await bundle.app.inject({ method: 'GET', url: '/api/concepts' });
-    expect(conceptsRes.statusCode).toBe(200);
-    const conceptsJson = conceptsRes.json() as { concepts: Array<{ id: string }> };
-    expect(conceptsJson.concepts.length).toBeGreaterThanOrEqual(10);
+  it('supports Scheme B study whiteboard, basic_shape pattern demos, heatmap toggle, and lossless return to match over WS', async () => {
+    const basicRes = await bundle.app.inject({
+      method: 'GET',
+      url: '/api/patterns?category=basic_shape&q=%E5%80%92%E6%89%91'
+    });
+    expect(basicRes.statusCode).toBe(200);
+    const basicJson = basicRes.json() as { total: number; items: Array<{ id: string; board_size: number }> };
+    expect(basicJson.total).toBeGreaterThanOrEqual(1);
+    const snapbackPatternId = basicJson.items[0].id;
+    expect(basicJson.items[0].board_size).toBe(9);
 
     const client = createWsClient(wsUrl);
     await client.openPromise;
@@ -178,12 +183,12 @@ describe('Server WebSocket integration', () => {
       expect(studySync.state.hasUnsavedChanges).toBe(false);
     }
 
-    // Load concept demo + toggle ownership heatmap
-    client.ws.send(JSON.stringify({ type: 'USER_STUDY_LOAD_CONCEPT', conceptId: 'snapback' }));
-    const conceptSync = await client.nextMessage(
-      (m) => m.type === 'STATE_SYNC' && m.state.studyState?.conceptId === 'snapback'
+    // Load merged 9x9 snapback pattern + toggle ownership heatmap
+    client.ws.send(JSON.stringify({ type: 'USER_STUDY_LOAD_PATTERN', patternId: snapbackPatternId }));
+    const patternSync = await client.nextMessage(
+      (m) => m.type === 'STATE_SYNC' && m.state.studyState?.activePattern?.id === snapbackPatternId
     );
-    expect(conceptSync.type).toBe('STATE_SYNC');
+    expect(patternSync.type).toBe('STATE_SYNC');
 
     client.ws.send(JSON.stringify({ type: 'USER_TOGGLE_HEATMAP', enabled: true }));
     const heatmapSync = await client.nextMessage(
@@ -287,5 +292,47 @@ describe('Server WebSocket integration', () => {
     } finally {
       await customBundle.app.close();
     }
+  });
+
+  it('serves Pattern Library HTTP search/summary and loads a pattern onto whiteboard over WS', async () => {
+    const summaryRes = await bundle.app.inject({ method: 'GET', url: '/api/patterns/summary' });
+    expect(summaryRes.statusCode).toBe(200);
+    const summary = summaryRes.json() as { loaded: boolean; total: number };
+    expect(summary.loaded).toBe(true);
+    expect(summary.total).toBeGreaterThan(1000);
+
+    const searchRes = await bundle.app.inject({
+      method: 'GET',
+      url: '/api/patterns?category=tsumego&difficulty=10k&limit=3'
+    });
+    expect(searchRes.statusCode).toBe(200);
+    const searchJson = searchRes.json() as {
+      total: number;
+      items: Array<{ id: string; name: string; clean_sgf?: string }>;
+    };
+    expect(searchJson.total).toBeGreaterThan(0);
+    expect(searchJson.items).toHaveLength(3);
+    expect(searchJson.items[0].clean_sgf).toBeUndefined();
+
+    const targetId = searchJson.items[0].id;
+    const client = createWsClient(wsUrl);
+    await client.openPromise;
+    await client.nextMessage((m) => m.type === 'STATE_SYNC');
+
+    client.ws.send(JSON.stringify({ type: 'USER_STUDY_LOAD_PATTERN', patternId: targetId }));
+    const loadedSync = await client.nextMessage(
+      (m) =>
+        m.type === 'STATE_SYNC' &&
+        m.state.workspaceMode === 'study' &&
+        m.state.studyState?.activePattern?.id === targetId
+    );
+    expect(loadedSync.type).toBe('STATE_SYNC');
+    if (loadedSync.type === 'STATE_SYNC') {
+      expect(loadedSync.state.studyState?.activePattern?.name).toBe(searchJson.items[0].name);
+      expect(loadedSync.state.studyState?.sgfMeta).toBeDefined();
+      expect(loadedSync.state.initialStones.length).toBeGreaterThan(0);
+    }
+
+    client.ws.close();
   });
 });

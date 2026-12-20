@@ -12,7 +12,7 @@ export * from './katago/switchableEngine.js';
 export * from './analyzer/featureExtractor.js';
 export * from './analyzer/localRegion.js';
 export * from './analyzer/pvAnalyzer.js';
-export * from './teaching/conceptDemos.js';
+export * from './patterns/patternLibrary.js';
 export * from './sgf/index.js';
 export * from './tools/registry.js';
 export * from './tools/coachTools.js';

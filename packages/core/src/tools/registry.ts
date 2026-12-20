@@ -5,6 +5,7 @@ import type { AgentChoice, VariationCard } from '@katago-coach/shared';
 import type { GameSessionManager } from '../game/sessionManager.js';
 import { SessionError } from '../game/sessionManager.js';
 import { KataGoEngineError, type KataGoEngine } from '../katago/types.js';
+import type { PatternLibrary } from '../patterns/patternLibrary.js';
 
 export type GeminiFunctionDeclaration = FunctionDeclaration;
 
@@ -16,6 +17,7 @@ export interface ToolTurnCollector {
 export interface ToolContext {
   session: GameSessionManager;
   katagoEngine: KataGoEngine;
+  patternLibrary?: PatternLibrary;
   collector: ToolTurnCollector;
 }
 

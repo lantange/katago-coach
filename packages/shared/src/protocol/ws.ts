@@ -10,6 +10,7 @@ import {
 import {
   StudyBrushSchema,
   StudySubModeSchema,
+  type MovePredictionResult,
   type SessionStateSnapshot
 } from '../types/session.js';
 
@@ -23,6 +24,9 @@ export const ClientMessageSchema = z.discriminatedUnion('type', [
   }),
   z.object({
     type: z.literal('USER_UNDO')
+  }),
+  z.object({
+    type: z.literal('USER_REDO')
   }),
   z.object({
     type: z.literal('USER_SAVE_GAME')
@@ -79,6 +83,10 @@ export const ClientMessageSchema = z.discriminatedUnion('type', [
     subMode: StudySubModeSchema
   }),
   z.object({
+    type: z.literal('USER_STUDY_REMOVE_ZERO_LIBERTY'),
+    switchToExplore: z.boolean().optional()
+  }),
+  z.object({
     type: z.literal('USER_STUDY_SET_BRUSH'),
     brush: StudyBrushSchema
   }),
@@ -102,8 +110,8 @@ export const ClientMessageSchema = z.discriminatedUnion('type', [
     type: z.literal('USER_STUDY_ANALYZE')
   }),
   z.object({
-    type: z.literal('USER_STUDY_LOAD_CONCEPT'),
-    conceptId: z.string().min(1)
+    type: z.literal('USER_STUDY_LOAD_PATTERN'),
+    patternId: z.string().min(1)
   }),
   z.object({
     type: z.literal('USER_START_MATCH_FROM_STUDY'),
@@ -115,6 +123,12 @@ export const ClientMessageSchema = z.discriminatedUnion('type', [
   z.object({
     type: z.literal('USER_TOGGLE_HEATMAP'),
     enabled: z.boolean()
+  }),
+  z.object({
+    type: z.literal('USER_PREDICT_MOVE'),
+    requestId: z.string().min(1),
+    coord: CoordStringSchema,
+    maxVisits: z.number().int().min(10).max(1000).optional()
   }),
   // M2.2: Standard SGF import, export, and study replay navigation
   z.object({
@@ -162,11 +176,22 @@ export type ServerMessage =
       summary: string;
     }
   | {
+      type: 'MOVE_PREDICTION';
+      prediction: MovePredictionResult;
+    }
+  | {
+      type: 'MOVE_PREDICTION_ERROR';
+      requestId: string;
+      coord: string;
+      message: string;
+    }
+  | {
       type: 'ERROR';
       code:
         | 'BOARD_LOCKED'
         | 'ILLEGAL_MOVE'
         | 'CANNOT_UNDO'
+        | 'CANNOT_REDO'
         | 'UNSAVED_CHANGES'
         | 'INVALID_MESSAGE'
         | 'NOT_FOUND'

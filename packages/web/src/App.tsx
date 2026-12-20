@@ -10,15 +10,15 @@ import { useGameStore } from './store/useGameStore';
 import { GoBoard } from './components/GoBoard';
 import { ChatPanel } from './components/ChatPanel';
 import {
-  ConceptDemoModal,
   ImportSgfModal,
   KataGoBackendModal,
   LoadGameModal,
   NewGameModal,
   PassConfirmModal,
+  PatternLibraryModal,
   StartMatchFromStudyModal,
   UnsavedConfirmModal,
-  type ConceptItem,
+  ZeroLibertyConfirmModal,
   type KataGoBackendStatus
 } from './components/Modals';
 
@@ -28,10 +28,15 @@ type ModalFlow =
   | { type: 'new_game'; forceDiscardUnsaved: boolean }
   | { type: 'open_game'; forceDiscardUnsaved: boolean }
   | { type: 'start_from_study'; forceDiscardUnsaved: boolean }
-  | { type: 'concepts' }
+  | { type: 'patterns' }
   | { type: 'backend' }
   | { type: 'import_sgf' }
-  | { type: 'pass_confirm' };
+  | { type: 'pass_confirm' }
+  | {
+      type: 'zero_liberty_confirm';
+      coords: string[];
+      next: 'explore' | 'analyze' | 'start_from_study' | 'heatmap';
+    };
 
 export const App: React.FC = () => {
   const {
@@ -43,8 +48,16 @@ export const App: React.FC = () => {
     toast,
     toolStatus,
     activeVariation,
+    predictionEnabled,
+    predictionVisits,
+    prediction,
+    predictionLoadingCoord,
     connect,
     setPendingCoord,
+    setPredictionEnabled,
+    setPredictionVisits,
+    requestPrediction,
+    clearPrediction,
     showToast,
     openVariation,
     stepVariation,
@@ -52,6 +65,7 @@ export const App: React.FC = () => {
     playMove,
     pass,
     undo,
+    redo,
     saveGame,
     newGame,
     setOpponentProfile,
@@ -60,18 +74,18 @@ export const App: React.FC = () => {
     sendChat,
     selectChoice,
     selectRegion,
-    enterLocalTrial,
     exitLocalTrial,
     enterStudy,
     returnToMatch,
     studySetSubMode,
+    studyRemoveZeroLiberty,
     studySetBrush,
     studyEditStone,
     studySetNextPlayer,
     studyClear,
     studyResetToBase,
     studyAnalyze,
-    studyLoadConcept,
+    studyLoadPattern,
     startMatchFromStudy,
     toggleHeatmap,
     importSgf,
@@ -81,8 +95,23 @@ export const App: React.FC = () => {
   } = useGameStore();
 
   const [modal, setModal] = useState<ModalFlow>(null);
-  const [concepts, setConcepts] = useState<ConceptItem[]>([]);
   const [backendStatus, setBackendStatus] = useState<KataGoBackendStatus | null>(null);
+  const [visitsDraft, setVisitsDraft] = useState<string>(String(predictionVisits));
+
+  useEffect(() => {
+    setVisitsDraft(String(predictionVisits));
+  }, [predictionVisits]);
+
+  const commitVisitsDraft = (raw: string) => {
+    const parsed = Number.parseInt(raw, 10);
+    if (!Number.isFinite(parsed)) {
+      setVisitsDraft(String(predictionVisits));
+      return;
+    }
+    const clamped = Math.max(10, Math.min(1000, parsed));
+    setPredictionVisits(clamped);
+    setVisitsDraft(String(clamped));
+  };
 
   const refreshBackendStatus = React.useCallback(async () => {
     try {
@@ -100,21 +129,6 @@ export const App: React.FC = () => {
     connect();
     void refreshBackendStatus();
   }, [connect, refreshBackendStatus]);
-
-  const loadConceptsList = async () => {
-    if (concepts.length === 0) {
-      try {
-        const res = await fetch('/api/concepts');
-        if (res.ok) {
-          const data = (await res.json()) as { concepts: ConceptItem[] };
-          setConcepts(data.concepts ?? []);
-        }
-      } catch {
-        // Ignore network fetch error; modal shows fallback message if empty
-      }
-    }
-    setModal({ type: 'concepts' });
-  };
 
   if (!state) {
     return (
@@ -144,11 +158,81 @@ export const App: React.FC = () => {
     }
   };
 
-  const handleClickStartMatchFromStudy = () => {
+  const zeroLibertyCoords = isStudyMode ? (state.studyState?.zeroLibertyCoords ?? []) : [];
+
+  const proceedStartMatchFromStudy = () => {
     if (state.suspendedMatch?.hasUnsavedChanges) {
       setModal({ type: 'unsaved', next: 'start_from_study' });
     } else {
       setModal({ type: 'start_from_study', forceDiscardUnsaved: false });
+    }
+  };
+
+  const handleClickStartMatchFromStudy = () => {
+    if (zeroLibertyCoords.length > 0) {
+      setModal({
+        type: 'zero_liberty_confirm',
+        coords: zeroLibertyCoords,
+        next: 'start_from_study'
+      });
+      return;
+    }
+    proceedStartMatchFromStudy();
+  };
+
+  const handleClickStudyExplore = () => {
+    if (zeroLibertyCoords.length > 0) {
+      setModal({
+        type: 'zero_liberty_confirm',
+        coords: zeroLibertyCoords,
+        next: 'explore'
+      });
+      return;
+    }
+    studySetSubMode('explore');
+  };
+
+  const handleClickStudyAnalyze = () => {
+    if (zeroLibertyCoords.length > 0) {
+      setModal({
+        type: 'zero_liberty_confirm',
+        coords: zeroLibertyCoords,
+        next: 'analyze'
+      });
+      return;
+    }
+    studyAnalyze();
+  };
+
+  const handleClickToggleHeatmap = () => {
+    if (isStudyMode && !heatmapEnabled && zeroLibertyCoords.length > 0) {
+      setModal({
+        type: 'zero_liberty_confirm',
+        coords: zeroLibertyCoords,
+        next: 'heatmap'
+      });
+      return;
+    }
+    toggleHeatmap(!heatmapEnabled);
+  };
+
+  const handleConfirmClearZeroLiberty = () => {
+    if (modal?.type !== 'zero_liberty_confirm') return;
+    const { coords, next } = modal;
+    setModal(null);
+    if (next === 'explore') {
+      studyRemoveZeroLiberty(true);
+      showToast('info', `已清理 ${coords.length} 颗无气棋子并切换至自由试下`);
+      return;
+    }
+    studyRemoveZeroLiberty(false);
+    showToast('info', `已清理 ${coords.length} 颗无气棋子`);
+    if (next === 'analyze') {
+      studyAnalyze();
+    } else if (next === 'heatmap') {
+      toggleHeatmap(true);
+    } else if (next === 'start_from_study') {
+      proceedStartMatchFromStudy();
     }
   };
 
@@ -282,9 +366,12 @@ export const App: React.FC = () => {
               </>
             )}
 
-            {isStudyMode && state.studyState?.conceptTitle && (
-              <span className="badge badge-concept">
-                演示：{state.studyState.conceptTitle}
+            {isStudyMode && state.studyState?.activePattern && (
+              <span
+                className="badge badge-concept"
+                title={state.studyState.activePattern.purpose}
+              >
+                题库：{state.studyState.activePattern.name} ({state.studyState.activePattern.difficulty_hint})
               </span>
             )}
 
@@ -339,10 +426,57 @@ export const App: React.FC = () => {
 
             <button
               className={`btn ${heatmapEnabled ? 'btn-active' : ''}`}
-              onClick={() => toggleHeatmap(!heatmapEnabled)}
+              onClick={handleClickToggleHeatmap}
               title="开启/关闭 KataGo 领地与死子热力图"
             >
               {heatmapEnabled ? '关闭热力图' : '领地热力图'}
+            </button>
+
+            <div
+              className={`prediction-control ${predictionEnabled ? 'active' : ''}`}
+              title="开启后，在实战落子或白板自由试下中悬停合法空点，自动预测后续棋局走势"
+            >
+              <button
+                className={`btn ${predictionEnabled ? 'btn-active' : ''}`}
+                onClick={() => setPredictionEnabled(!predictionEnabled)}
+              >
+                {predictionEnabled ? '关闭预测' : '走法预测'}
+              </button>
+              <label className="prediction-visits-wrap" title="预测搜索次数（10-1000 visits，默认 50）">
+                <input
+                  type="number"
+                  className="prediction-visits-input"
+                  min={10}
+                  max={1000}
+                  step={10}
+                  value={visitsDraft}
+                  onChange={(e) => {
+                    const next = e.target.value;
+                    setVisitsDraft(next);
+                    const parsed = Number.parseInt(next, 10);
+                    if (Number.isFinite(parsed) && parsed >= 10 && parsed <= 1000) {
+                      setPredictionVisits(parsed);
+                    }
+                  }}
+                  onBlur={() => commitVisitsDraft(visitsDraft)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      commitVisitsDraft(visitsDraft);
+                      (e.target as HTMLInputElement).blur();
+                    }
+                  }}
+                  aria-label="走法预测 visits 设置"
+                />
+                <span className="prediction-visits-unit">v</span>
+              </label>
+            </div>
+
+            <button
+              className="btn"
+              onClick={() => setModal({ type: 'patterns' })}
+              title="从内置 4951 条死活题、手筋、定式与职业名局资产库中检索并载入白板"
+            >
+              棋谱/题库
             </button>
 
             <button
@@ -383,10 +517,7 @@ export const App: React.FC = () => {
               </>
             ) : (
               <>
-                <button className="btn" onClick={loadConceptsList}>
-                  基础概念演示
-                </button>
-                <button className="btn" onClick={studyAnalyze}>
+                <button className="btn" onClick={handleClickStudyAnalyze}>
                   KataGo 分析
                 </button>
                 <button className="btn btn-primary" onClick={handleClickStartMatchFromStudy}>
@@ -427,12 +558,18 @@ export const App: React.FC = () => {
             isSubmitting={isSubmitting}
             pendingCoord={pendingCoord}
             activeVariation={activeVariation}
+            predictionEnabled={predictionEnabled}
+            predictionVisits={predictionVisits}
+            prediction={prediction}
+            predictionLoadingCoord={predictionLoadingCoord}
             onPendingChange={setPendingCoord}
             onConfirmMove={playMove}
             onStudyEditStone={(coord) => studyEditStone(coord)}
             onSelectRegion={selectRegion}
             onStepVariation={stepVariation}
             onCloseVariation={closeVariation}
+            onRequestPrediction={requestPrediction}
+            onClearPrediction={clearPrediction}
             onIllegalClick={(msg) => showToast('error', msg)}
           />
         </div>
@@ -440,6 +577,26 @@ export const App: React.FC = () => {
         {/* Bottom action bar (mode-aware) */}
         {isStudyMode && state.studyState?.sgfMeta && (
           <div className="sgf-replay-bar">
+            {state.studyState.activePattern && (
+              <div className="pattern-active-banner">
+                <div className="pattern-active-info">
+                  <span className="pattern-badge pattern-badge-cat">
+                    {state.studyState.activePattern.difficulty_hint}
+                  </span>
+                  <strong>{state.studyState.activePattern.name}</strong>
+                  {state.studyState.activePattern.purpose && (
+                    <span className="muted-text">· {state.studyState.activePattern.purpose}</span>
+                  )}
+                </div>
+                <button
+                  className="btn btn-xs"
+                  onClick={() => setModal({ type: 'patterns' })}
+                  title="切换其他题库题目或棋谱"
+                >
+                  换一题
+                </button>
+              </div>
+            )}
             <div className="sgf-replay-row">
               <div className="sgf-replay-meta">
                 <strong>{state.studyState.sgfMeta.title || 'SGF 打谱'}</strong>
@@ -546,17 +703,9 @@ export const App: React.FC = () => {
             >
               停着 (Pass)
             </button>
-            {state.boardMode === 'local_trial' ? (
+            {state.boardMode === 'local_trial' && (
               <button className="btn btn-primary" onClick={exitLocalTrial}>
                 退出试炼，回到实战
-              </button>
-            ) : (
-              <button
-                className="btn"
-                disabled={!state.permissions.canPlayMove || isSubmitting}
-                onClick={() => enterLocalTrial()}
-              >
-                局部试炼
               </button>
             )}
           </footer>
@@ -573,7 +722,7 @@ export const App: React.FC = () => {
               <button
                 className={`btn btn-xs ${state.studyState?.subMode === 'explore' ? 'btn-active' : ''}`}
                 disabled={state.controlState !== 'FREE_STUDY'}
-                onClick={() => studySetSubMode('explore')}
+                onClick={handleClickStudyExplore}
               >
                 自由试下
               </button>
@@ -631,8 +780,17 @@ export const App: React.FC = () => {
                   className="btn btn-xs"
                   disabled={!state.permissions.canUndo || isSubmitting}
                   onClick={undo}
+                  title={state.permissions.canUndo ? '退回一手' : '当前没有可退回的着法'}
                 >
                   退回一手
+                </button>
+                <button
+                  className="btn btn-xs"
+                  disabled={!state.permissions.canRedo || isSubmitting}
+                  onClick={redo}
+                  title={state.permissions.canRedo ? '前进一手（恢复刚退回的着法）' : '当前没有可前进的着法'}
+                >
+                  前进一手
                 </button>
                 <button
                   className="btn btn-xs"
@@ -710,11 +868,10 @@ export const App: React.FC = () => {
         />
       )}
 
-      {modal?.type === 'concepts' && (
-        <ConceptDemoModal
-          concepts={concepts}
-          onSelect={(conceptId) => {
-            studyLoadConcept(conceptId);
+      {modal?.type === 'patterns' && (
+        <PatternLibraryModal
+          onSelect={(patternId) => {
+            studyLoadPattern(patternId);
             setModal(null);
           }}
           onClose={() => setModal(null)}
@@ -751,6 +908,23 @@ export const App: React.FC = () => {
             pass();
             setModal(null);
           }}
+          onCancel={() => setModal(null)}
+        />
+      )}
+
+      {modal?.type === 'zero_liberty_confirm' && (
+        <ZeroLibertyConfirmModal
+          coords={modal.coords}
+          actionLabel={
+            modal.next === 'explore'
+              ? '切换至自由试下'
+              : modal.next === 'analyze'
+                ? 'KataGo 分析'
+                : modal.next === 'heatmap'
+                  ? '开启领地热力图'
+                  : '从当前局面开战'
+          }
+          onConfirm={handleConfirmClearZeroLiberty}
           onCancel={() => setModal(null)}
         />
       )}

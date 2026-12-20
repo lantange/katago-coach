@@ -5,6 +5,9 @@ import websocket from '@fastify/websocket';
 import type { WebSocket } from 'ws';
 import {
   ClientMessageSchema,
+  PatternCategorySchema,
+  PatternConfidenceSchema,
+  PatternRegionTypeSchema,
   type BoardSize,
   type LocalRegion,
   type OpponentProfile,
@@ -19,8 +22,8 @@ import {
   GameSessionManager,
   GameStorage,
   GeminiClient,
-  listConceptDemos,
   MockKataGoEngine,
+  PatternLibrary,
   RealKataGoEngine,
   RemoteKataGoEngine,
   SessionError,
@@ -44,6 +47,7 @@ import {
 
 export interface CreateServerOptions {
   gamesDir?: string;
+  patternsDir?: string;
   fixturesDir?: string;
   config?: CoachConfig;
   configPath?: string;
@@ -51,6 +55,7 @@ export interface CreateServerOptions {
   katagoEngine?: KataGoEngine;
   llmClient?: LlmClient;
   session?: GameSessionManager;
+  patternLibrary?: PatternLibrary;
   colabKeepaliveIntervalMs?: number;
   colabOps?: {
     checkEnv?: () => Promise<ColabEnvCheckResult>;
@@ -65,6 +70,7 @@ export interface ServerBundle {
   app: FastifyInstance;
   session: GameSessionManager;
   agent: CoachAgent;
+  patternLibrary: PatternLibrary;
 }
 
 function sendJson(socket: WebSocket, msg: ServerMessage): void {
@@ -78,6 +84,10 @@ export async function createServer(options: CreateServerOptions = {}): Promise<S
     options.gamesDir ??
     options.config?.storage.gamesDir ??
     path.resolve(process.cwd(), 'data/games');
+  const patternsDir =
+    options.patternsDir ??
+    options.config?.storage.patternsDir ??
+    path.resolve(process.cwd(), 'data/patterns');
   const fixturesDir = options.fixturesDir ?? options.config?.katago.fixturesDir;
 
   const workspaceRoot = options.workspaceRoot ?? process.cwd();
@@ -141,6 +151,19 @@ export async function createServer(options: CreateServerOptions = {}): Promise<S
         })
       : undefined);
 
+  const patternLibrary = options.patternLibrary ?? new PatternLibrary({ patternsDir });
+  if (!options.patternLibrary) {
+    try {
+      await patternLibrary.load();
+    } catch (err) {
+      // Non-fatal: keep server operational even if patterns_index.json is malformed
+      console.warn(
+        '[PatternLibrary] Failed to load patterns_index.json:',
+        err instanceof Error ? err.message : String(err)
+      );
+    }
+  }
+
   const session =
     options.session ?? new GameSessionManager({ storage, katagoEngine, hasHumanModel });
   const registry = createCoachToolRegistry();
@@ -148,6 +171,7 @@ export async function createServer(options: CreateServerOptions = {}): Promise<S
   const agent = new CoachAgent({
     session,
     katagoEngine,
+    patternLibrary,
     registry,
     scheduler,
     llmClient
@@ -248,7 +272,51 @@ export async function createServer(options: CreateServerOptions = {}): Promise<S
   });
 
   app.get('/api/health', async () => ({ ok: true }));
-  app.get('/api/concepts', async () => ({ concepts: listConceptDemos() }));
+
+  app.get('/api/patterns/summary', async () => patternLibrary.getSummary());
+
+  app.get<{
+    Querystring: {
+      q?: string;
+      keyword?: string;
+      category?: string;
+      difficulty?: string;
+      regionType?: string;
+      boardSize?: string;
+      hasMarks?: string;
+      confidence?: string;
+      random?: string;
+      limit?: string;
+      offset?: string;
+    };
+  }>('/api/patterns', async (request) => {
+    const qs = request.query ?? {};
+    const categoryParsed = qs.category ? PatternCategorySchema.safeParse(qs.category) : null;
+    const regionParsed = qs.regionType ? PatternRegionTypeSchema.safeParse(qs.regionType) : null;
+    const confParsed = qs.confidence ? PatternConfidenceSchema.safeParse(qs.confidence) : null;
+    const boardSizeNum = qs.boardSize ? Number.parseInt(qs.boardSize, 10) : undefined;
+    const limitNum = qs.limit ? Number.parseInt(qs.limit, 10) : 24;
+    const offsetNum = qs.offset ? Number.parseInt(qs.offset, 10) : 0;
+
+    return patternLibrary.search({
+      keyword: qs.q ?? qs.keyword,
+      category: categoryParsed?.success ? categoryParsed.data : undefined,
+      difficulty: qs.difficulty,
+      regionType: regionParsed?.success ? regionParsed.data : undefined,
+      boardSize: Number.isFinite(boardSizeNum) ? boardSizeNum : undefined,
+      hasMarks:
+        qs.hasMarks === 'true' ? true : qs.hasMarks === 'false' ? false : undefined,
+      confidence: confParsed?.success ? confParsed.data : undefined,
+      random: qs.random === 'true' || qs.random === '1',
+      limit: Number.isFinite(limitNum) ? limitNum : 24,
+      offset: Number.isFinite(offsetNum) ? offsetNum : 0
+    });
+  });
+
+  app.post('/api/patterns/reload', async () => {
+    const summary = await patternLibrary.reload();
+    return { ok: true, summary };
+  });
 
   app.get('/api/katago/backend', async () => {
     const localModelExists = await fileExists(backendState.mainModelPath);
@@ -522,6 +590,9 @@ export async function createServer(options: CreateServerOptions = {}): Promise<S
           case 'USER_UNDO':
             session.userUndo();
             break;
+          case 'USER_REDO':
+            session.userRedo();
+            break;
           case 'USER_SAVE_GAME': {
             const saved = await session.saveGame();
             sendJson(socket, {
@@ -693,6 +764,11 @@ export async function createServer(options: CreateServerOptions = {}): Promise<S
           case 'USER_STUDY_SET_SUBMODE':
             session.studySetSubMode(msg.subMode);
             break;
+          case 'USER_STUDY_REMOVE_ZERO_LIBERTY':
+            session.studyRemoveZeroLibertyStones({
+              switchToExplore: msg.switchToExplore
+            });
+            break;
           case 'USER_STUDY_SET_BRUSH':
             session.studySetBrush(msg.brush);
             break;
@@ -711,9 +787,14 @@ export async function createServer(options: CreateServerOptions = {}): Promise<S
           case 'USER_STUDY_ANALYZE':
             await session.studyAnalyzePosition();
             break;
-          case 'USER_STUDY_LOAD_CONCEPT':
-            session.studyLoadConcept(msg.conceptId, false);
+          case 'USER_STUDY_LOAD_PATTERN': {
+            const record = patternLibrary.getById(msg.patternId);
+            if (!record) {
+              throw new SessionError('NOT_FOUND', `未找到题库条目：${msg.patternId}`);
+            }
+            session.studyLoadPattern(record, false);
             break;
+          }
           case 'USER_START_MATCH_FROM_STUDY':
             await session.startMatchFromStudy({
               userColor: msg.userColor,
@@ -725,6 +806,27 @@ export async function createServer(options: CreateServerOptions = {}): Promise<S
           case 'USER_TOGGLE_HEATMAP':
             await session.toggleHeatmap(msg.enabled);
             break;
+          case 'USER_PREDICT_MOVE': {
+            try {
+              const prediction = await session.predictMoveContinuation({
+                requestId: msg.requestId,
+                coord: msg.coord,
+                maxVisits: msg.maxVisits
+              });
+              sendJson(socket, {
+                type: 'MOVE_PREDICTION',
+                prediction
+              });
+            } catch (err: unknown) {
+              sendJson(socket, {
+                type: 'MOVE_PREDICTION_ERROR',
+                requestId: msg.requestId,
+                coord: msg.coord,
+                message: err instanceof Error ? err.message : String(err)
+              });
+            }
+            break;
+          }
           case 'USER_IMPORT_SGF':
             session.importSgfToStudy(msg.sgfContent, false);
             break;
@@ -762,5 +864,5 @@ export async function createServer(options: CreateServerOptions = {}): Promise<S
     });
   });
 
-  return { app, session, agent };
+  return { app, session, agent, patternLibrary };
 }

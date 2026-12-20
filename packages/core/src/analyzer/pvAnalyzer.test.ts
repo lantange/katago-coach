@@ -9,7 +9,6 @@ import { GameSessionManager } from '../game/sessionManager.js';
 import { MockKataGoEngine } from '../katago/mockEngine.js';
 import type { KataGoEngine } from '../katago/types.js';
 import { GameStorage } from '../storage/gameStorage.js';
-import { getConceptDemoById } from '../teaching/conceptDemos.js';
 import { createCoachToolRegistry } from '../tools/coachTools.js';
 import { CoreToolScheduler, type ToolTurnCollector } from '../tools/registry.js';
 import { compareMoveOwnerships } from './featureExtractor.js';
@@ -19,12 +18,21 @@ const FIXTURES_DIR = path.resolve(process.cwd(), 'fixtures/katago');
 
 describe('M2.1.5: PV tactical analyzer, move ownership diff & eval cache', () => {
   it('decodes snapback PV captures, atari, and produces both before and after ASCII crops', () => {
-    const snap = getConceptDemoById('snapback')!;
-    const validated = validateInitialBoard(snap.boardSize, snap.initialStones);
+    const validated = validateInitialBoard(9, [
+      { player: 'W', coord: 'A8' },
+      { player: 'W', coord: 'B8' },
+      { player: 'W', coord: 'C8' },
+      { player: 'W', coord: 'C9' },
+      { player: 'B', coord: 'A7' },
+      { player: 'B', coord: 'B7' },
+      { player: 'B', coord: 'C7' },
+      { player: 'B', coord: 'D8' },
+      { player: 'B', coord: 'D9' }
+    ]);
     expect(validated.ok).toBe(true);
     if (!validated.ok) return;
 
-    const result = analyzePvSequence(validated.board, snap.initialPlayer, snap.demoMoves);
+    const result = analyzePvSequence(validated.board, 'B', ['B9', 'A9', 'B9']);
     expect(result.steps).toHaveLength(3);
     expect(result.steps[0].atariTargets.length).toBeGreaterThan(0);
     expect(result.steps[0].selfAtari).toBe(true);

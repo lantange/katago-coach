@@ -3,6 +3,7 @@ import type {
   BoardSize,
   ClientMessage,
   LocalRegion,
+  MovePredictionResult,
   OpponentProfile,
   SavedGameMeta,
   ServerMessage,
@@ -38,8 +39,17 @@ interface GameStore {
   toast: ToastMessage | null;
   toolStatus: ToolStatusState | null;
   activeVariation: ActiveVariationState | null;
+  predictionEnabled: boolean;
+  predictionVisits: number;
+  prediction: MovePredictionResult | null;
+  predictionLoadingCoord: string | null;
+  activePredictionRequestId: string | null;
   connect: () => void;
   setPendingCoord: (coord: string | null) => void;
+  setPredictionEnabled: (enabled: boolean) => void;
+  setPredictionVisits: (visits: number) => void;
+  requestPrediction: (coord: string) => void;
+  clearPrediction: () => void;
   showToast: (kind: 'info' | 'error', text: string) => void;
   clearToast: () => void;
   openVariation: (card: VariationCard) => void;
@@ -49,6 +59,7 @@ interface GameStore {
   playMove: (coord: string) => void;
   pass: () => void;
   undo: () => void;
+  redo: () => void;
   saveGame: () => void;
   newGame: (
     boardSize: BoardSize,
@@ -67,13 +78,14 @@ interface GameStore {
   enterStudy: (options?: { copyFromMatch?: boolean; boardSize?: BoardSize }) => void;
   returnToMatch: () => void;
   studySetSubMode: (subMode: StudySubMode) => void;
+  studyRemoveZeroLiberty: (switchToExplore?: boolean) => void;
   studySetBrush: (brush: StudyBrush) => void;
   studyEditStone: (coord: string, action?: 'B' | 'W' | 'erase' | 'toggle') => void;
   studySetNextPlayer: (player: StoneColor) => void;
   studyClear: (boardSize?: BoardSize) => void;
   studyResetToBase: () => void;
   studyAnalyze: () => void;
-  studyLoadConcept: (conceptId: string) => void;
+  studyLoadPattern: (patternId: string) => void;
   startMatchFromStudy: (options: {
     userColor: StoneColor;
     opponentProfile?: OpponentProfile;
@@ -105,6 +117,11 @@ export const useGameStore = create<GameStore>((set, get) => ({
   toast: null,
   toolStatus: null,
   activeVariation: null,
+  predictionEnabled: false,
+  predictionVisits: 50,
+  prediction: null,
+  predictionLoadingCoord: null,
+  activePredictionRequestId: null,
 
   showToast: (kind, text) => {
     if (toastTimer) clearTimeout(toastTimer);
@@ -117,6 +134,61 @@ export const useGameStore = create<GameStore>((set, get) => ({
   clearToast: () => set({ toast: null }),
 
   setPendingCoord: (coord) => set({ pendingCoord: coord }),
+
+  setPredictionEnabled: (enabled) =>
+    set(
+      enabled
+        ? { predictionEnabled: true }
+        : {
+            predictionEnabled: false,
+            prediction: null,
+            predictionLoadingCoord: null,
+            activePredictionRequestId: null
+          }
+    ),
+
+  setPredictionVisits: (visits) => {
+    const clamped = Math.max(10, Math.min(1000, Math.round(visits)));
+    set({
+      predictionVisits: clamped,
+      prediction: null,
+      predictionLoadingCoord: null,
+      activePredictionRequestId: null
+    });
+  },
+
+  requestPrediction: (coord) => {
+    const { predictionEnabled, predictionVisits } = get();
+    if (!predictionEnabled) return;
+    const upper = coord.toUpperCase();
+    const requestId = `pred_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    set({
+      predictionLoadingCoord: upper,
+      activePredictionRequestId: requestId
+    });
+    if (socket && socket.readyState === WebSocket.OPEN) {
+      socket.send(
+        JSON.stringify({
+          type: 'USER_PREDICT_MOVE',
+          requestId,
+          coord: upper,
+          maxVisits: predictionVisits
+        } satisfies ClientMessage)
+      );
+    } else {
+      set({ predictionLoadingCoord: null, activePredictionRequestId: null });
+    }
+  },
+
+  clearPrediction: () => {
+    const { prediction, predictionLoadingCoord, activePredictionRequestId } = get();
+    if (!prediction && !predictionLoadingCoord && !activePredictionRequestId) return;
+    set({
+      prediction: null,
+      predictionLoadingCoord: null,
+      activePredictionRequestId: null
+    });
+  },
 
   openVariation: (card) =>
     set({ activeVariation: { card, step: card.moves.length }, pendingCoord: null }),
@@ -166,16 +238,52 @@ export const useGameStore = create<GameStore>((set, get) => ({
               prevState !== null &&
               (prevState.workspaceMode !== msg.state.workspaceMode ||
                 prevState.boardSize !== msg.state.boardSize);
+            const positionChanged =
+              prevState === null ||
+              modeOrSizeChanged ||
+              prevState.turn !== msg.state.turn ||
+              prevState.nextPlayer !== msg.state.nextPlayer ||
+              prevState.boardMode !== msg.state.boardMode ||
+              prevState.studyState?.subMode !== msg.state.studyState?.subMode ||
+              prevState.lastMove?.coord !== msg.state.lastMove?.coord ||
+              prevState.initialStones.length !== msg.state.initialStones.length;
             set({
               state: msg.state,
               pendingCoord: null,
               isSubmitting: false,
               activeVariation: modeOrSizeChanged ? null : get().activeVariation,
+              ...(positionChanged
+                ? {
+                    prediction: null,
+                    predictionLoadingCoord: null,
+                    activePredictionRequestId: null
+                  }
+                : {}),
               toolStatus:
                 msg.state.controlState === 'USER_PLAYING' || msg.state.controlState === 'FREE_STUDY'
                   ? null
                   : get().toolStatus
             });
+            break;
+          }
+          case 'MOVE_PREDICTION': {
+            const { activePredictionRequestId, predictionEnabled } = get();
+            if (predictionEnabled && msg.prediction.requestId === activePredictionRequestId) {
+              set({
+                prediction: msg.prediction,
+                predictionLoadingCoord: null
+              });
+            }
+            break;
+          }
+          case 'MOVE_PREDICTION_ERROR': {
+            const { activePredictionRequestId } = get();
+            if (msg.requestId === activePredictionRequestId) {
+              set({
+                prediction: null,
+                predictionLoadingCoord: null
+              });
+            }
             break;
           }
           case 'AGENT_TOOL_STATUS':
@@ -242,6 +350,11 @@ export const useGameStore = create<GameStore>((set, get) => ({
     set({ isSubmitting: true, pendingCoord: null });
     get().send({ type: 'USER_UNDO' });
   },
+  redo: () => {
+    if (get().isSubmitting) return;
+    set({ isSubmitting: true, pendingCoord: null });
+    get().send({ type: 'USER_REDO' });
+  },
   saveGame: () => get().send({ type: 'USER_SAVE_GAME' }),
   newGame: (boardSize, userColor, opponentProfile, forceDiscardUnsaved) =>
     get().send({
@@ -269,6 +382,8 @@ export const useGameStore = create<GameStore>((set, get) => ({
     }),
   returnToMatch: () => get().send({ type: 'USER_RETURN_TO_MATCH' }),
   studySetSubMode: (subMode) => get().send({ type: 'USER_STUDY_SET_SUBMODE', subMode }),
+  studyRemoveZeroLiberty: (switchToExplore) =>
+    get().send({ type: 'USER_STUDY_REMOVE_ZERO_LIBERTY', switchToExplore }),
   studySetBrush: (brush) => get().send({ type: 'USER_STUDY_SET_BRUSH', brush }),
   studyEditStone: (coord, action) =>
     get().send({ type: 'USER_STUDY_EDIT_STONE', coord, action }),
@@ -276,7 +391,7 @@ export const useGameStore = create<GameStore>((set, get) => ({
   studyClear: (boardSize) => get().send({ type: 'USER_STUDY_CLEAR', boardSize }),
   studyResetToBase: () => get().send({ type: 'USER_STUDY_RESET_TO_BASE' }),
   studyAnalyze: () => get().send({ type: 'USER_STUDY_ANALYZE' }),
-  studyLoadConcept: (conceptId) => get().send({ type: 'USER_STUDY_LOAD_CONCEPT', conceptId }),
+  studyLoadPattern: (patternId) => get().send({ type: 'USER_STUDY_LOAD_PATTERN', patternId }),
   startMatchFromStudy: (options) =>
     get().send({
       type: 'USER_START_MATCH_FROM_STUDY',

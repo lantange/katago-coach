@@ -1,6 +1,7 @@
 import type { AgentChoice, SessionStateSnapshot } from '@katago-coach/shared';
 import type { GameSessionManager } from '../game/sessionManager.js';
 import type { KataGoEngine } from '../katago/types.js';
+import type { PatternLibrary } from '../patterns/patternLibrary.js';
 import type {
   CoreToolScheduler,
   ToolRegistry,
@@ -18,7 +19,7 @@ export const COACH_SYSTEM_PROMPT = `你是 KataGo-Coach，一位耐心、专业�
    - 若学生想自己框选，调用 manage_local_trial(action="request_user_select")；
    - 若学生确认开始，调用 manage_local_trial(action="start")。
 4. 当学生要求“悔一步 / 保存棋局 / 新开棋局 / 打开棋局 / 调整对手棋力或段位（如换 10k、5k、3d、超人类）”时，必须调用 game_session_action；如果返回 NEEDS_SAVE_CONFIRMATION，请礼貌提示用户先确认是否保存。
-5. 当学生询问围棋入门基础概念（如气、提子、打吃、虎口、打劫、真眼假眼、征子、枷吃、倒扑、接不归、双活）并希望在棋盘演示时，必须调用 load_concept_demo（严禁自己编坐标），系统会自动挂起当前实战并在临时白板上摆好经典图形与变化图。
+5. 当学生询问围棋入门基础概念（如气、提子、打吃、虎口、打劫、真假眼、征子、枷吃、倒扑、接不归、双活），或要求出死活题、练习手筋、学习定式、赏析职业名局时，必须先调用 search_go_patterns 从内置资产库检索，再用 load_go_pattern 把选中的条目摆到临时白板；讲解时严格依据工具返回的 purpose、teaching_points、mark_labels 以及 KataGo 评估数据。**如果 search_go_patterns 检索结果为 0（未命中任何条目），必须直接如实回答“当前题库中暂时没有该专题的演示棋谱”，严禁凭空编造棋形、坐标或解答步骤。**
 6. 当学生要求“打开白板/复制当前局面到白板研究/在白板上摆某些指定坐标的棋子/回到刚才挂起的实战”时，调用 switch_workspace_mode 或 setup_board_position。白板属于临时教学，讲完随时可无损返回原实战。
 7. 评估局面、回答“现在谁地盘大/哪块棋死了”时，直接调用 evaluate_position（已内置返回九宫格领地与判死棋子摘要），**不要擅自开启热力图**；只有当学生明确说出“打开热力图 / 显示热力图 / 关闭热力图”时，才调用 toggle_ownership_heatmap。
 8. 对话期间左侧棋盘默认锁定。除非用户明确要求立即回到棋盘（此时调用 release_board_control），否则请用简洁、通俗的中文讲解完毕，让系统附带选项供用户决定继续追问或交还控制权。
@@ -31,6 +32,7 @@ export const COACH_SYSTEM_PROMPT = `你是 KataGo-Coach，一位耐心、专业�
 export interface CoachAgentOptions {
   session: GameSessionManager;
   katagoEngine: KataGoEngine;
+  patternLibrary?: PatternLibrary;
   registry: ToolRegistry;
   scheduler: CoreToolScheduler;
   llmClient?: LlmClient;
@@ -52,8 +54,13 @@ function buildCompactContext(snap: SessionStateSnapshot): string {
     `用户执: ${snap.userColor} | 对手级别: ${snap.opponentProfile} | 模式: ${snap.boardMode} | 控制态: ${snap.controlState}`,
     `最后一手: ${snap.lastMove ? `${snap.lastMove.player} ${snap.lastMove.coord}` : '无'} | 最新评估: ${evalText}`
   ];
-  if (snap.studyState?.conceptTitle) {
-    lines.push(`当前白板概念演示: ${snap.studyState.conceptTitle} (${snap.studyState.conceptId})`);
+  if (snap.studyState?.activePattern) {
+    const p = snap.studyState.activePattern;
+    lines.push(
+      `当前白板题库素材: [${p.category}] ${p.name} (难度: ${p.difficulty_hint}, 区域: ${p.region}, 标记: ${p.mark_labels.join(',') || '无'})`
+    );
+    if (p.purpose) lines.push(`教学目标: ${p.purpose}`);
+    if (p.teaching_points) lines.push(`教学提示: ${p.teaching_points}`);
   }
   if (snap.heatmap?.enabled) {
     const deadText =
@@ -108,6 +115,7 @@ function ensureSafeChoices(
 export class CoachAgent {
   private readonly session: GameSessionManager;
   private readonly katagoEngine: KataGoEngine;
+  private readonly patternLibrary?: PatternLibrary;
   private readonly registry: ToolRegistry;
   private readonly scheduler: CoreToolScheduler;
   private readonly llmClient?: LlmClient;
@@ -116,6 +124,7 @@ export class CoachAgent {
   constructor(options: CoachAgentOptions) {
     this.session = options.session;
     this.katagoEngine = options.katagoEngine;
+    this.patternLibrary = options.patternLibrary;
     this.registry = options.registry;
     this.scheduler = options.scheduler;
     this.llmClient = options.llmClient;
@@ -181,6 +190,7 @@ export class CoachAgent {
           const toolResult = await this.scheduler.schedule(call.name, call.args, {
             session: this.session,
             katagoEngine: this.katagoEngine,
+            patternLibrary: this.patternLibrary,
             collector
           });
           responseParts.push({

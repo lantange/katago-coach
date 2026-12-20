@@ -15,7 +15,8 @@
     "proxy": ""
   },
   "storage": {
-    "gamesDir": "./data/games"
+    "gamesDir": "./data/games",
+    "patternsDir": "./data/patterns"
   },
   "server": {
     "port": 3001,

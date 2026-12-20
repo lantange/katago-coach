@@ -1,0 +1,39 @@
+{
+  "generated_at": "2026-12-20T03:34:16.555Z",
+  "totalManifestEntries": 4961,
+  "taggedCount": 4961,
+  "untaggedCount": 0,
+  "acceptedCount": 4961,
+  "rejectedCount": 0,
+  "byCategory": {
+    "basic_shape": 11,
+    "tsumego": 4608,
+    "tesuji": 44,
+    "joseki": 118,
+    "full_game": 180
+  },
+  "byConfidence": {
+    "high": 558,
+    "medium": 4403
+  },
+  "byDifficulty": {
+    "25k-20k": 10,
+    "15k-10k": 1252,
+    "9k-5k": 1220,
+    "4k-1d": 1422,
+    "4d+": 181,
+    "4k-1k": 231,
+    "1d-3d": 345,
+    "9k-1k": 1,
+    "4k-3d": 57,
+    "9k-1d": 1,
+    "9k-3d": 60,
+    "9k-2d": 1,
+    "职业名局": 180
+  },
+  "byBoardSize": {
+    "9": 10,
+    "13": 1,
+    "19": 4950
+  }
+}

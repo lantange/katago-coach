@@ -11,6 +11,8 @@ import {
   MoveCoordSchema,
   OPPONENT_PROFILE_OPTIONS,
   OpponentProfileSchema,
+  PatternCategorySchema,
+  PatternRegionTypeSchema,
   StoneColorSchema
 } from '@katago-coach/shared';
 import {
@@ -32,7 +34,7 @@ import {
 } from '../game/rules.js';
 import { buildPositionAnalysisEntry, SessionError } from '../game/sessionManager.js';
 import { buildBidirectionalAllowMoves } from '../katago/types.js';
-import { CONCEPT_DEMOS, listConceptDemos } from '../teaching/conceptDemos.js';
+import { parseSgf } from '../sgf/parser.js';
 import { ToolRegistry } from './registry.js';
 
 function getInitialKataGoFields(session: {
@@ -940,77 +942,7 @@ export function createCoachToolRegistry(): ToolRegistry {
     }
   });
 
-  // 12. load_concept_demo (M2.1: Zero-hallucination beginner concept templates)
-  registry.register({
-    name: 'load_concept_demo',
-    description:
-      '加载内置的围棋入门基础概念演示图形到临时白板（自动挂起原实战、加标注并推送可点击变化图卡片）。支持 list 查看全部概念，或直接传 conceptId（liberties/atari/tiger_mouth/simple_ko/true_vs_false_eye/ladder/net/snapback/connect_and_die/seki）。',
-    parameters: {
-      type: Type.OBJECT,
-      properties: {
-        action: {
-          type: Type.STRING,
-          enum: ['load', 'list'],
-          description: '默认 load；传 list 返回全部可用基础概念清单'
-        },
-        conceptId: {
-          type: Type.STRING,
-          enum: CONCEPT_DEMOS.map((c) => c.id),
-          description: '概念模板 ID'
-        }
-      }
-    },
-    schema: z.object({
-      action: z.enum(['load', 'list']).optional(),
-      conceptId: z.string().optional()
-    }),
-    execute: async (args, { session, collector }) => {
-      if (args.action === 'list' || !args.conceptId) {
-        return {
-          ok: true,
-          data: { concepts: listConceptDemos() }
-        };
-      }
-
-      const { snapshot, concept } = session.studyLoadConcept(args.conceptId, true);
-
-      // Validate and push built-in demoMoves as a clickable variation card with per-step captions
-      const pvDecoded = analyzePvSequence(snapshot.board, snapshot.nextPlayer, concept.demoMoves, {
-        includeLocalCrops: false
-      });
-      const validatedMoves = pvDecoded.steps.map((s) => ({
-        player: s.player,
-        coord: s.coord,
-        caption: s.caption
-      }));
-
-      if (validatedMoves.length > 0) {
-        collector.variations.push({
-          variationId: randomUUID().slice(0, 8),
-          title: concept.demoTitle,
-          baseTurn: 0,
-          baseBoard: cloneBoard(snapshot.board),
-          moves: validatedMoves,
-          description: concept.summary
-        });
-      }
-
-      return {
-        ok: true,
-        data: {
-          conceptId: concept.id,
-          title: concept.title,
-          category: concept.category,
-          summary: concept.summary,
-          explanation: concept.explanation,
-          demoMoves: validatedMoves,
-          suspendedMatch: snapshot.suspendedMatch
-        }
-      };
-    }
-  });
-
-  // 13. toggle_ownership_heatmap (M2.1: Ownership territory & dead-stone overlay)
+  // 12. toggle_ownership_heatmap (M2.1: Ownership territory & dead-stone overlay)
   registry.register({
     name: 'toggle_ownership_heatmap',
     description:
@@ -1078,6 +1010,184 @@ export function createCoachToolRegistry(): ToolRegistry {
           error: err instanceof Error ? err.message : String(err)
         };
       }
+    }
+  });
+
+  // 15. search_go_patterns (Pattern Library search — returns metadata only, never raw SGF)
+  registry.register({
+    name: 'search_go_patterns',
+    description:
+      '从内置围棋教学资产库（4951 条已清洗打标的死活题、手筋、定式、职业名局与基础棋形）中检索棋谱元数据。当学生要求出死活题、学手筋、看定式或赏析名局时调用；仅返回结构化元数据与教学提示（不含原始 SGF），选中后再调用 load_go_pattern 摆盘。',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        keyword: {
+          type: Type.STRING,
+          description: '检索关键词（空格分隔多个词），如："星位 小飞挂"、"点眼"、"打劫"、"赵治勋"、"AlphaGo"'
+        },
+        category: {
+          type: Type.STRING,
+          enum: ['tsumego', 'tesuji', 'joseki', 'full_game', 'basic_shape'],
+          description: '教学分类：tsumego(死活题)、tesuji(手筋/战斗)、joseki(定式)、full_game(职业名局)、basic_shape(基础棋形)'
+        },
+        difficulty: {
+          type: Type.STRING,
+          description: '难度要求，支持级段位或区间（如 "15k-10k"、"10k"、"3d"、"初级"、"职业名局"）'
+        },
+        regionType: {
+          type: Type.STRING,
+          enum: ['corner_only', 'side_only', 'center_only', 'full_board'],
+          description: '棋形空间区域类型（角部/边路/中腹/全局）'
+        },
+        boardSize: {
+          type: Type.INTEGER,
+          description: '可选，限定棋盘路数（如 13 或 19）'
+        },
+        hasMarks: {
+          type: Type.BOOLEAN,
+          description: '可选，true 表示只检索带盘面字母/图形标注的棋谱'
+        },
+        random: {
+          type: Type.BOOLEAN,
+          description: '可选，true 表示在命中结果中随机抽题（适合学生要求“随机出一道死活题”）'
+        },
+        limit: {
+          type: Type.INTEGER,
+          description: '返回条数，默认 5，最大 10'
+        }
+      }
+    },
+    schema: z.object({
+      keyword: z.string().optional(),
+      category: PatternCategorySchema.optional(),
+      difficulty: z.string().optional(),
+      regionType: PatternRegionTypeSchema.optional(),
+      boardSize: z.number().int().optional(),
+      hasMarks: z.boolean().optional(),
+      random: z.boolean().optional(),
+      limit: z.number().int().min(1).max(10).optional()
+    }),
+    execute: async (args, { patternLibrary }) => {
+      if (!patternLibrary || patternLibrary.size() === 0) {
+        return {
+          ok: false,
+          errorCode: 'NOT_FOUND',
+          errorMessage: '围棋教学资产库尚未加载或为空（data/patterns/patterns_index.json）'
+        };
+      }
+      const res = patternLibrary.search({
+        keyword: args.keyword,
+        category: args.category,
+        difficulty: args.difficulty,
+        regionType: args.regionType,
+        boardSize: args.boardSize,
+        hasMarks: args.hasMarks,
+        random: args.random,
+        limit: args.limit ?? 5
+      });
+      return {
+        ok: true,
+        data: {
+          totalMatched: res.total,
+          returnedCount: res.items.length,
+          items: res.items
+        }
+      };
+    }
+  });
+
+  // 16. load_go_pattern (Load a selected pattern from Pattern Library onto study whiteboard)
+  registry.register({
+    name: 'load_go_pattern',
+    description:
+      '按 patternId 从内置教学资产库加载指定棋谱/死活题/定式/名局到临时白板（自动挂起当前实战），返回该条目的教学要点、标记字母与打谱步数信息。严禁编造不存在的 patternId，必须先通过 search_go_patterns 获取。',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        patternId: {
+          type: Type.STRING,
+          description: '由 search_go_patterns 返回的条目 ID（如 sgf_2cfc68db24a5）'
+        }
+      },
+      required: ['patternId']
+    },
+    schema: z.object({
+      patternId: z.string().min(1)
+    }),
+    execute: async (args, { session, patternLibrary, collector }) => {
+      if (!patternLibrary) {
+        return {
+          ok: false,
+          errorCode: 'NOT_FOUND',
+          errorMessage: '围棋教学资产库尚未加载'
+        };
+      }
+      const record = patternLibrary.getById(args.patternId);
+      if (!record) {
+        return {
+          ok: false,
+          errorCode: 'NOT_FOUND',
+          errorMessage: `未找到题库条目：${args.patternId}`
+        };
+      }
+      const { snapshot, meta, pattern } = session.studyLoadPattern(record, true);
+
+      // For short basic_shape teaching demos, also push mainline sequence as a clickable variation card
+      let demoMoves: Array<{ player: 'B' | 'W'; coord: string; caption: string }> | undefined;
+      if (record.category === 'basic_shape' && meta.totalSteps > 0 && meta.totalSteps <= 15) {
+        try {
+          const doc = parseSgf(record.clean_sgf);
+          const mainlineCoords: string[] = [];
+          let demoTitle = pattern.name;
+          let cursor = doc.root;
+          while (cursor.children.length > 0) {
+            cursor = cursor.children[0];
+            if (mainlineCoords.length === 0 && cursor.comment) {
+              demoTitle = cursor.comment;
+            }
+            if (cursor.move) {
+              mainlineCoords.push(cursor.move.coord);
+            }
+          }
+          if (mainlineCoords.length > 0) {
+            const pvDecoded = analyzePvSequence(snapshot.board, snapshot.nextPlayer, mainlineCoords, {
+              includeLocalCrops: false
+            });
+            demoMoves = pvDecoded.steps.map((s) => ({
+              player: s.player,
+              coord: s.coord,
+              caption: s.caption
+            }));
+            if (demoMoves.length > 0) {
+              collector.variations.push({
+                variationId: randomUUID().slice(0, 8),
+                title: demoTitle,
+                baseTurn: 0,
+                baseBoard: cloneBoard(snapshot.board),
+                moves: demoMoves,
+                description: pattern.purpose
+              });
+            }
+          }
+        } catch {
+          // Non-fatal: SGF replay bar still provides full step navigation
+        }
+      }
+
+      return {
+        ok: true,
+        data: {
+          pattern,
+          boardSize: snapshot.boardSize,
+          initialPlayer: snapshot.initialPlayer,
+          initialStonesCount: snapshot.initialStones.length,
+          totalSteps: meta.totalSteps,
+          hasBranches: meta.hasBranches,
+          currentComment: meta.currentComment,
+          demoMoves,
+          suspendedMatch: snapshot.suspendedMatch
+        }
+      };
     }
   });
 

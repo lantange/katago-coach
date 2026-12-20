@@ -280,6 +280,36 @@ export type ValidateInitialBoardResult =
     };
 
 /**
+ * Find all GTP coordinates belonging to stone groups that currently have 0 liberties.
+ */
+export function findZeroLibertyCoords(board: CellState[][]): string[] {
+  const boardSize = board.length as BoardSize;
+  const checked = new Set<string>();
+  const deadCoords: string[] = [];
+
+  for (let row = 0; row < boardSize; row++) {
+    for (let col = 0; col < boardSize; col++) {
+      if (board[row][col] === null) continue;
+      const key = `${row},${col}`;
+      if (checked.has(key)) continue;
+      const group = getGroupAndLiberties(board, { row, col });
+      if (!group) continue;
+      for (const s of group.stones) {
+        checked.add(`${s.row},${s.col}`);
+      }
+      if (group.liberties.length === 0) {
+        for (const s of group.stones) {
+          deadCoords.push(pointToGtp(s, boardSize));
+        }
+      }
+    }
+  }
+
+  deadCoords.sort();
+  return deadCoords;
+}
+
+/**
  * Deterministic validation for arbitrary static stone setups (`initialStones`):
  * - All coordinates must be in bounds for `boardSize`
  * - No duplicate coordinates
@@ -319,27 +349,8 @@ export function validateInitialBoard(
   }
 
   if (!options?.allowZeroLiberty) {
-    const checked = new Set<string>();
-    const deadCoords: string[] = [];
-    for (let row = 0; row < boardSize; row++) {
-      for (let col = 0; col < boardSize; col++) {
-        if (board[row][col] === null) continue;
-        const key = `${row},${col}`;
-        if (checked.has(key)) continue;
-        const group = getGroupAndLiberties(board, { row, col });
-        if (!group) continue;
-        for (const s of group.stones) {
-          checked.add(`${s.row},${s.col}`);
-        }
-        if (group.liberties.length === 0) {
-          for (const s of group.stones) {
-            deadCoords.push(pointToGtp(s, boardSize));
-          }
-        }
-      }
-    }
+    const deadCoords = findZeroLibertyCoords(board);
     if (deadCoords.length > 0) {
-      deadCoords.sort();
       return {
         ok: false,
         reason: 'ZERO_LIBERTY_GROUP',

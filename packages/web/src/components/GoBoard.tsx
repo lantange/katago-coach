@@ -1,5 +1,11 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import type { BoardSize, CellState, LocalRegion, SessionStateSnapshot } from '@katago-coach/shared';
+import type {
+  BoardSize,
+  CellState,
+  LocalRegion,
+  MovePredictionResult,
+  SessionStateSnapshot
+} from '@katago-coach/shared';
 import type { ActiveVariationState } from '../store/useGameStore';
 
 const GTP_COLS = 'ABCDEFGHJKLMNOPQRST';
@@ -55,12 +61,18 @@ interface GoBoardProps {
   isSubmitting: boolean;
   pendingCoord: string | null;
   activeVariation: ActiveVariationState | null;
+  predictionEnabled: boolean;
+  predictionVisits: number;
+  prediction: MovePredictionResult | null;
+  predictionLoadingCoord: string | null;
   onPendingChange: (coord: string | null) => void;
   onConfirmMove: (coord: string) => void;
   onStudyEditStone: (coord: string) => void;
   onSelectRegion: (region: LocalRegion) => void;
   onStepVariation: (delta: number) => void;
   onCloseVariation: () => void;
+  onRequestPrediction: (coord: string) => void;
+  onClearPrediction: () => void;
   onIllegalClick: (message: string) => void;
 }
 
@@ -69,12 +81,18 @@ export const GoBoard: React.FC<GoBoardProps> = ({
   isSubmitting,
   pendingCoord,
   activeVariation,
+  predictionEnabled,
+  predictionVisits,
+  prediction,
+  predictionLoadingCoord,
   onPendingChange,
   onConfirmMove,
   onStudyEditStone,
   onSelectRegion,
   onStepVariation,
   onCloseVariation,
+  onRequestPrediction,
+  onClearPrediction,
   onIllegalClick
 }) => {
   const [hoverCoord, setHoverCoord] = useState<string | null>(null);
@@ -102,6 +120,8 @@ export const GoBoard: React.FC<GoBoardProps> = ({
   const isViewingVariation = activeVariation !== null;
   const canEditNow = Boolean(permissions.canEditBoard) && !isSubmitting && !isViewingVariation;
   const canPlayNow = permissions.canPlayMove && !isSubmitting && !isViewingVariation;
+  const canPredictNow =
+    predictionEnabled && canPlayNow && (!isStudyMode || studyState?.subMode === 'explore');
   const isBoardInteractive = canPlayNow || canEditNow;
   const activeStoneColor = isStudyMode ? nextPlayer : userColor;
   const isInLocalTrial = boardMode === 'local_trial' && localRegion !== null;
@@ -159,6 +179,92 @@ export const GoBoard: React.FC<GoBoardProps> = ({
     const maxCol = Math.max(localRegion.minCol, localRegion.maxCol);
     return row >= minRow && row <= maxRow && col >= minCol && col <= maxCol;
   };
+
+  const predictTargetCoord = useMemo(() => {
+    if (!canPredictNow) return null;
+    const checkEligible = (candidate: string | null): string | null => {
+      if (!candidate) return null;
+      const pt = coordToPoint(candidate, boardSize);
+      if (!pt) return null;
+      if (isInLocalTrial && localRegion) {
+        const minRow = Math.min(localRegion.minRow, localRegion.maxRow);
+        const maxRow = Math.max(localRegion.minRow, localRegion.maxRow);
+        const minCol = Math.min(localRegion.minCol, localRegion.maxCol);
+        const maxCol = Math.max(localRegion.minCol, localRegion.maxCol);
+        if (pt.row < minRow || pt.row > maxRow || pt.col < minCol || pt.col > maxCol) {
+          return null;
+        }
+      }
+      if (board[pt.row][pt.col] !== null || koPoint === candidate) return null;
+      return candidate;
+    };
+    if (hoverCoord) {
+      return checkEligible(hoverCoord);
+    }
+    if (!isStudyMode && pendingCoord) {
+      return checkEligible(pendingCoord);
+    }
+    return null;
+  }, [
+    canPredictNow,
+    hoverCoord,
+    pendingCoord,
+    isStudyMode,
+    boardSize,
+    board,
+    koPoint,
+    isInLocalTrial,
+    localRegion
+  ]);
+
+  useEffect(() => {
+    if (!canPredictNow || !predictTargetCoord) {
+      onClearPrediction();
+      return;
+    }
+    if (
+      prediction &&
+      prediction.coord === predictTargetCoord &&
+      prediction.visits === predictionVisits
+    ) {
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      onRequestPrediction(predictTargetCoord);
+    }, 240);
+    return () => window.clearTimeout(timer);
+  }, [
+    canPredictNow,
+    predictTargetCoord,
+    predictionVisits,
+    prediction?.coord,
+    prediction?.visits,
+    onRequestPrediction,
+    onClearPrediction
+  ]);
+
+  const showPrediction =
+    canPredictNow &&
+    prediction !== null &&
+    predictTargetCoord !== null &&
+    prediction.coord === predictTargetCoord &&
+    prediction.moves.length > 0;
+
+  const predictedStoneMap = useMemo(() => {
+    const map = new Map<string, { player: 'B' | 'W'; steps: number[] }>();
+    if (!showPrediction || !prediction) return map;
+    prediction.moves.forEach((m, idx) => {
+      if (m.coord === 'pass') return;
+      const key = m.coord.toUpperCase();
+      const existing = map.get(key);
+      if (existing) {
+        existing.steps.push(idx + 1);
+      } else {
+        map.set(key, { player: m.player, steps: [idx + 1] });
+      }
+    });
+    return map;
+  }, [showPrediction, prediction]);
 
   // Support Space/Enter to confirm pending stone
   useEffect(() => {
@@ -311,6 +417,29 @@ export const GoBoard: React.FC<GoBoardProps> = ({
         </div>
       )}
 
+      {showPrediction && prediction && (
+        <div className="prediction-banner" role="status">
+          <span>
+            🔮 预测 <strong>{prediction.coord}</strong> 后续 {prediction.moves.length} 手（
+            {prediction.visits}v）
+          </span>
+          <span className="prediction-eval">
+            落子后黑胜率 {(prediction.blackWinrate * 100).toFixed(1)}% ·{' '}
+            {prediction.blackScoreLead >= 0
+              ? `黑 +${prediction.blackScoreLead.toFixed(1)}`
+              : `白 +${Math.abs(prediction.blackScoreLead).toFixed(1)}`}
+          </span>
+        </div>
+      )}
+      {canPredictNow &&
+        !showPrediction &&
+        predictionLoadingCoord &&
+        predictionLoadingCoord === predictTargetCoord && (
+          <div className="prediction-banner" role="status">
+            ⏳ 正在预测 <strong>{predictionLoadingCoord}</strong> 后续走势（{predictionVisits}v）...
+          </div>
+        )}
+
       <svg
         className={`go-board-svg ${!isBoardInteractive ? 'locked' : ''}`}
         viewBox={`0 0 ${svgSize} ${svgSize}`}
@@ -413,6 +542,7 @@ export const GoBoard: React.FC<GoBoardProps> = ({
             const isHoverEdit = hoverCoord === coord && canEditNow;
             const ann = !isViewingVariation ? annotations.find((a) => a.coord === coord) : undefined;
             const varNum = variationNumbers.get(coord);
+            const predStone = predictedStoneMap.get(coord);
             const ownVal = showHeatmap && heatmap ? heatmap.ownership[r * boardSize + c] : 0;
             const deadInfo = deadStoneMap.get(coord);
             const annStroke =
@@ -494,7 +624,7 @@ export const GoBoard: React.FC<GoBoardProps> = ({
                 )}
 
                 {/* Hover ghost stone (play mode or study setup brush) */}
-                {isHoverPlay && !isPending && (
+                {isHoverPlay && !isPending && !predStone && (
                   <circle
                     cx={cx}
                     cy={cy}
@@ -617,6 +747,45 @@ export const GoBoard: React.FC<GoBoardProps> = ({
                   >
                     {varNum}
                   </text>
+                )}
+
+                {/* Hover move prediction PV sequence overlay */}
+                {predStone && (
+                  <g pointerEvents="none">
+                    <circle
+                      cx={cx}
+                      cy={cy}
+                      r={stoneRadius * 0.94}
+                      fill={
+                        predStone.player === 'B'
+                          ? 'url(#blackStoneGrad)'
+                          : 'url(#whiteStoneGrad)'
+                      }
+                      stroke={
+                        predStone.steps[0] === 1
+                          ? '#0284c7'
+                          : predStone.player === 'B'
+                            ? '#111'
+                            : '#64748b'
+                      }
+                      strokeWidth={predStone.steps[0] === 1 ? 2.4 : 1.2}
+                      opacity={predStone.steps[0] === 1 ? 0.86 : 0.72}
+                    />
+                    <text
+                      x={cx}
+                      y={cy + Math.max(3.5, cell * 0.12)}
+                      textAnchor="middle"
+                      fontSize={
+                        predStone.steps.length > 1
+                          ? Math.max(8, cell * 0.26)
+                          : Math.max(10, cell * 0.34)
+                      }
+                      fontWeight={700}
+                      fill={predStone.player === 'B' ? '#fff' : '#0f172a'}
+                    >
+                      {predStone.steps.join('/')}
+                    </text>
+                  </g>
                 )}
 
                 {/* Agent annotation: circle / triangle / square / label */}

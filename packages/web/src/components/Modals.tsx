@@ -1,9 +1,14 @@
-import React, { useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import {
   getOpponentProfileLabel,
   OPPONENT_PROFILE_OPTIONS,
   type BoardSize,
   type OpponentProfile,
+  type PatternCategory,
+  type PatternLibrarySummary,
+  type PatternRegionType,
+  type PatternSearchResult,
+  type PatternSummary,
   type SavedGameMeta,
   type StoneColor
 } from '@katago-coach/shared';
@@ -188,6 +193,38 @@ export const PassConfirmModal: React.FC<{
   </div>
 );
 
+export const ZeroLibertyConfirmModal: React.FC<{
+  coords: string[];
+  actionLabel: string;
+  onConfirm: () => void;
+  onCancel: () => void;
+}> = ({ coords, actionLabel, onConfirm, onCancel }) => {
+  const displayCoords =
+    coords.length <= 12
+      ? coords.join('、')
+      : `${coords.slice(0, 12).join('、')} 等共 ${coords.length} 颗`;
+
+  return (
+    <div className="modal-backdrop">
+      <div className="modal-card">
+        <h3>发现无气棋子</h3>
+        <p>
+          当前盘面存在 <strong>{coords.length}</strong> 颗无气棋子（{displayCoords}
+          ），在「{actionLabel}」前需要先移除这些无气死子。是否一键清理并继续？
+        </p>
+        <div className="modal-actions">
+          <button className="btn btn-primary" onClick={onConfirm}>
+            一键清理并继续
+          </button>
+          <button className="btn" onClick={onCancel}>
+            取消
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+};
+
 export const StartMatchFromStudyModal: React.FC<{
   boardSize: BoardSize;
   nextPlayer: StoneColor;
@@ -287,46 +324,6 @@ export const StartMatchFromStudyModal: React.FC<{
     </div>
   );
 };
-
-export interface ConceptItem {
-  id: string;
-  title: string;
-  category: string;
-  summary: string;
-}
-
-export const ConceptDemoModal: React.FC<{
-  concepts: ConceptItem[];
-  onSelect: (conceptId: string) => void;
-  onClose: () => void;
-}> = ({ concepts, onSelect, onClose }) => (
-  <div className="modal-backdrop">
-    <div className="modal-card modal-wide">
-      <h3>围棋入门基础概念演示</h3>
-      <p className="muted-text" style={{ marginTop: 0 }}>
-        点击任意概念，一键在白板上摆出经典教学图形并可自由试下或向教练提问。
-      </p>
-      <div className="games-list">
-        {concepts.map((c) => (
-          <button key={c.id} className="game-row" onClick={() => onSelect(c.id)}>
-            <div>
-              <strong>
-                [{c.category}] {c.title}
-              </strong>
-              <div className="game-row-meta">{c.summary}</div>
-            </div>
-            <span className="game-row-time">载入 →</span>
-          </button>
-        ))}
-      </div>
-      <div className="modal-actions">
-        <button className="btn" onClick={onClose}>
-          关闭
-        </button>
-      </div>
-    </div>
-  </div>
-);
 
 export interface KataGoBackendStatus {
   mode: 'mock' | 'real' | 'colab';
@@ -829,6 +826,295 @@ export const ImportSgfModal: React.FC<{
           <button className="btn" onClick={onClose}>
             取消
           </button>
+        </div>
+      </div>
+    </div>
+  );
+};
+
+const PATTERN_CATEGORY_LABELS: Record<PatternCategory, string> = {
+  tsumego: '死活题',
+  tesuji: '手筋/战斗',
+  joseki: '定式',
+  full_game: '职业名局',
+  basic_shape: '基础棋形'
+};
+
+const PATTERN_REGION_TYPE_LABELS: Record<PatternRegionType, string> = {
+  corner_only: '角部',
+  side_only: '边路',
+  center_only: '中腹',
+  full_board: '全局'
+};
+
+const DIFFICULTY_FILTER_OPTIONS = [
+  { value: '', label: '全部难度' },
+  { value: '25k-20k', label: '入门 (25k-20k)' },
+  { value: '15k-10k', label: '初级 (15k-10k)' },
+  { value: '9k-5k', label: '中级 (9k-5k)' },
+  { value: '4k-1k', label: '高水准级位 (4k-1k)' },
+  { value: '1d-3d', label: '业余低段 (1d-3d)' },
+  { value: '4d+', label: '业余高段 (4d+)' },
+  { value: '职业名局', label: '职业名局' }
+];
+
+const PAGE_SIZE = 12;
+
+export const PatternLibraryModal: React.FC<{
+  onSelect: (patternId: string) => void;
+  onClose: () => void;
+}> = ({ onSelect, onClose }) => {
+  const [summary, setSummary] = useState<PatternLibrarySummary | null>(null);
+  const [category, setCategory] = useState<PatternCategory | ''>('');
+  const [difficulty, setDifficulty] = useState('');
+  const [regionType, setRegionType] = useState<PatternRegionType | ''>('');
+  const [keyword, setKeyword] = useState('');
+  const [debouncedKeyword, setDebouncedKeyword] = useState('');
+  const [offset, setOffset] = useState(0);
+  const [result, setResult] = useState<PatternSearchResult>({ total: 0, items: [] });
+  const [loading, setLoading] = useState(false);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      setDebouncedKeyword(keyword.trim());
+      setOffset(0);
+    }, 220);
+    return () => clearTimeout(timer);
+  }, [keyword]);
+
+  useEffect(() => {
+    fetch('/api/patterns/summary')
+      .then((res) => (res.ok ? res.json() : Promise.reject(new Error(`HTTP ${res.status}`))))
+      .then((data: PatternLibrarySummary) => setSummary(data))
+      .catch(() => {
+        // Summary badge is optional
+      });
+  }, []);
+
+  const buildQueryParams = useCallback(
+    (overrides?: { random?: boolean; limit?: number; offset?: number }) => {
+      const params = new URLSearchParams();
+      if (category) params.set('category', category);
+      if (difficulty) params.set('difficulty', difficulty);
+      if (regionType) params.set('regionType', regionType);
+      if (debouncedKeyword) params.set('q', debouncedKeyword);
+      if (overrides?.random) params.set('random', 'true');
+      params.set('limit', String(overrides?.limit ?? PAGE_SIZE));
+      params.set('offset', String(overrides?.offset ?? offset));
+      return params.toString();
+    },
+    [category, difficulty, regionType, debouncedKeyword, offset]
+  );
+
+  useEffect(() => {
+    let cancelled = false;
+    setLoading(true);
+    setErrorMsg(null);
+    fetch(`/api/patterns?${buildQueryParams()}`)
+      .then((res) => (res.ok ? res.json() : Promise.reject(new Error(`HTTP ${res.status}`))))
+      .then((data: PatternSearchResult) => {
+        if (!cancelled) {
+          setResult(data);
+        }
+      })
+      .catch((err: unknown) => {
+        if (!cancelled) {
+          setErrorMsg(err instanceof Error ? err.message : '加载题库失败');
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [buildQueryParams]);
+
+  const handleRandomPick = async () => {
+    setErrorMsg(null);
+    try {
+      const res = await fetch(`/api/patterns?${buildQueryParams({ random: true, limit: 1, offset: 0 })}`);
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data = (await res.json()) as PatternSearchResult;
+      if (data.items.length === 0) {
+        setErrorMsg('当前筛选条件下没有可抽取的题目，请放宽条件重试');
+        return;
+      }
+      onSelect(data.items[0].id);
+    } catch (err: unknown) {
+      setErrorMsg(err instanceof Error ? err.message : '随机抽题失败');
+    }
+  };
+
+  const totalPages = Math.max(1, Math.ceil(result.total / PAGE_SIZE));
+  const currentPage = Math.floor(offset / PAGE_SIZE) + 1;
+
+  const categoryTabs: Array<{ value: PatternCategory | ''; label: string; count?: number }> = [
+    { value: '', label: '全部', count: summary?.total },
+    { value: 'tsumego', label: '死活题', count: summary?.byCategory.tsumego },
+    { value: 'tesuji', label: '手筋/战斗', count: summary?.byCategory.tesuji },
+    { value: 'joseki', label: '定式', count: summary?.byCategory.joseki },
+    { value: 'full_game', label: '职业名局', count: summary?.byCategory.full_game },
+    { value: 'basic_shape', label: '基础棋形', count: summary?.byCategory.basic_shape }
+  ];
+
+  return (
+    <div className="modal-backdrop">
+      <div className="modal-card modal-card-wide pattern-modal">
+        <div className="pattern-modal-header">
+          <div>
+            <h3>围棋棋谱与死活题库</h3>
+            <p className="modal-desc" style={{ marginBottom: 0 }}>
+              已清洗校验并完成语义打标的标准棋谱资产（共 {summary?.total ?? result.total}{' '}
+              条），选中后将在临时白板打开，不影响后台挂起的实战。
+            </p>
+          </div>
+          <button
+            type="button"
+            className="btn btn-primary"
+            onClick={() => void handleRandomPick()}
+            disabled={loading || result.total === 0}
+            title="在当前筛选条件下随机抽取一题直接加载到白板"
+          >
+            🎲 随机来一题
+          </button>
+        </div>
+
+        <div className="pattern-tabs">
+          {categoryTabs.map((tab) => (
+            <button
+              key={tab.value || 'all'}
+              type="button"
+              className={`btn btn-xs ${category === tab.value ? 'btn-primary' : ''}`}
+              onClick={() => {
+                setCategory(tab.value);
+                setOffset(0);
+              }}
+            >
+              {tab.label}
+              {typeof tab.count === 'number' ? ` (${tab.count})` : ''}
+            </button>
+          ))}
+        </div>
+
+        <div className="pattern-filters">
+          <input
+            type="text"
+            className="pattern-search-input"
+            value={keyword}
+            onChange={(e) => setKeyword(e.target.value)}
+            placeholder="搜索标题、标签或知识点（如：点眼、打劫、星位、赵治勋、AlphaGo）"
+          />
+          <select
+            className="pattern-select"
+            value={difficulty}
+            onChange={(e) => {
+              setDifficulty(e.target.value);
+              setOffset(0);
+            }}
+          >
+            {DIFFICULTY_FILTER_OPTIONS.map((opt) => (
+              <option key={opt.value || 'all'} value={opt.value}>
+                {opt.label}
+              </option>
+            ))}
+          </select>
+          <select
+            className="pattern-select"
+            value={regionType}
+            onChange={(e) => {
+              setRegionType(e.target.value as PatternRegionType | '');
+              setOffset(0);
+            }}
+          >
+            <option value="">全部区域</option>
+            <option value="corner_only">角部</option>
+            <option value="side_only">边路</option>
+            <option value="center_only">中腹</option>
+            <option value="full_board">全局</option>
+          </select>
+        </div>
+
+        {errorMsg && <div className="modal-error-banner">{errorMsg}</div>}
+
+        <div className="pattern-list">
+          {loading ? (
+            <p className="muted-text" style={{ textAlign: 'center', padding: '24px 0' }}>
+              正在检索题库...
+            </p>
+          ) : result.items.length === 0 ? (
+            <p className="muted-text" style={{ textAlign: 'center', padding: '24px 0' }}>
+              没有找到匹配的棋谱条目，试试更换关键词或筛选条件。
+            </p>
+          ) : (
+            result.items.map((item: PatternSummary) => (
+              <div
+                key={item.id}
+                className="pattern-card"
+                onClick={() => onSelect(item.id)}
+                role="button"
+                tabIndex={0}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    onSelect(item.id);
+                  }
+                }}
+              >
+                <div className="pattern-card-top">
+                  <strong className="pattern-card-title">{item.name}</strong>
+                  <div className="pattern-card-badges">
+                    <span className="pattern-badge pattern-badge-cat">
+                      {PATTERN_CATEGORY_LABELS[item.category]}
+                    </span>
+                    <span className="pattern-badge">{item.difficulty_hint}</span>
+                    <span className="pattern-badge">
+                      {PATTERN_REGION_TYPE_LABELS[item.region_type]} ·{' '}
+                      {item.initial_player === 'B' ? '黑先' : '白先'}
+                    </span>
+                  </div>
+                </div>
+                {item.purpose && <div className="pattern-card-purpose">{item.purpose}</div>}
+                {item.tags.length > 0 && (
+                  <div className="pattern-tags">
+                    {item.tags.slice(0, 6).map((tag) => (
+                      <span key={tag} className="pattern-tag">
+                        #{tag}
+                      </span>
+                    ))}
+                  </div>
+                )}
+              </div>
+            ))
+          )}
+        </div>
+
+        <div className="pattern-pagination">
+          <span className="muted-text">
+            共命中 {result.total} 条 · 第 {currentPage} / {totalPages} 页
+          </span>
+          <div style={{ display: 'flex', gap: '8px', alignItems: 'center' }}>
+            <button
+              type="button"
+              className="btn btn-xs"
+              disabled={offset === 0 || loading}
+              onClick={() => setOffset(Math.max(0, offset - PAGE_SIZE))}
+            >
+              上一页
+            </button>
+            <button
+              type="button"
+              className="btn btn-xs"
+              disabled={offset + PAGE_SIZE >= result.total || loading}
+              onClick={() => setOffset(offset + PAGE_SIZE)}
+            >
+              下一页
+            </button>
+            <button type="button" className="btn" onClick={onClose}>
+              关闭
+            </button>
+          </div>
         </div>
       </div>
     </div>
