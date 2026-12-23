@@ -13,9 +13,10 @@ description: 分析局部为何已定型/可以脱先，或推演局部至终局
 1. **确认局部范围**：
    - 若用户已在左盘通过 `BoardSelection` 指定了 `allowedPoints` 或目标棋块，直接采用；
    - 若范围不明确，先用 `board_overlay` 标出建议关注的局部区域，并调 `ask_human(expectBoardInput: "selection")` 确认范围（提醒用户尽量多包含 1~2 路外气以免撞墙假死）。
-2. **先静态检查再引擎推演**：
+2. **先静态检查再局部终局推演**：
    - 先用 `inspect_board(features: ["groups", "benson", "region_topology", "ko_status"])` 确认是否存在打劫或已无条件活棋；
-   - 结合 `evaluate_position` / `simulate_line`（Stage 3 接入独立 `local_rollout` 后优先调用 `local_rollout`）推演局部定型变化。
+   - 优先调用 `local_rollout(allowedPoints, targetCoords, patchStones, useTsumegoFrame, maxPlies)` 在后台沙盒中让 KataGo 限区黑白交替推演至终局（自动触发 Benson 过关、双 pass、提劫无本身劫定格、循环劫、ownership 收敛或步数上限诚实兜底）；
+   - 如需对比单手脱先 vs 局部补一手，可辅以 `katago_analyze(moves: [...])` 计算目差变化。
 3. **直观呈现证据**：
-   - 用 `demonstrate_variation` 推送关键定型序列卡片，让用户在左盘逐步查看；
-   - 明确指出是否涉及打劫（强调局部推演不考虑外部劫材）、以及局部目数/死活归属变化，讲清“为什么此刻可以脱先”。
+   - 直接将 `local_rollout` 返回的 `moveCoordSequence` 喂给 `demonstrate_variation` 推送关键定型序列卡片，让用户在左盘逐步查看；
+   - 明确报告 `stopReason`、`localOutcome` 与 `localScoreDeltaBlack`，指出是否涉及打劫（强调局部推演不考虑外部劫材），讲清“为什么此刻可以脱先”或“必须补哪一手”。

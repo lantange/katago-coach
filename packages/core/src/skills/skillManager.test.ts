@@ -28,6 +28,8 @@ describe('SkillManager: always-on rules, progressive loading & whitelisted scrip
     const indexPrompt = manager.buildSkillIndexPrompt();
     expect(indexPrompt).toContain('life-and-death-proof');
     expect(indexPrompt).toContain('check_preconditions.mjs');
+    expect(indexPrompt).toContain('local_exact_solve.mjs');
+    expect(indexPrompt).toContain('tsumego_frame.mjs');
     expect(indexPrompt).toContain('workspace_controls.md');
 
     // Load SKILL.md and reference file

@@ -53,14 +53,21 @@ export function regionToCoords(boardSize: BoardSize, region: LocalRegion): strin
  * Protocol invariant (verified in fixtures/katago/README.md):
  * Local trial allowMoves MUST constrain BOTH 'B' and 'W' so neither side tenukis outside the box.
  */
+export function buildBidirectionalAllowMovesFromCoords(
+  coords: string[],
+  untilDepth = 12
+): KataGoAllowMoveSpec[] {
+  const normalized = [...new Set(coords.map((c) => c.toUpperCase()))];
+  return [
+    { player: 'B', moves: [...normalized], untilDepth },
+    { player: 'W', moves: [...normalized], untilDepth }
+  ];
+}
+
 export function buildBidirectionalAllowMoves(
   boardSize: BoardSize,
   region: LocalRegion,
   untilDepth = 12
 ): KataGoAllowMoveSpec[] {
-  const moves = regionToCoords(boardSize, region);
-  return [
-    { player: 'B', moves: [...moves], untilDepth },
-    { player: 'W', moves: [...moves], untilDepth }
-  ];
+  return buildBidirectionalAllowMovesFromCoords(regionToCoords(boardSize, region), untilDepth);
 }

@@ -11,6 +11,7 @@ import {
   BoardSelectionSchema,
   StudyBrushSchema,
   StudySubModeSchema,
+  type AgentTraceStep,
   type MovePredictionResult,
   type SessionStateSnapshot
 } from '../types/session.js';
@@ -60,12 +61,9 @@ export const ClientMessageSchema = z.discriminatedUnion('type', [
     choiceId: z.string().min(1)
   }),
   z.object({
-    type: z.literal('USER_SELECT_REGION'),
-    region: LocalRegionSchema
-  }),
-  z.object({
     type: z.literal('USER_ENTER_LOCAL_TRIAL'),
-    region: LocalRegionSchema.optional()
+    region: LocalRegionSchema.optional(),
+    allowedPoints: z.array(CoordStringSchema).optional()
   }),
   z.object({
     type: z.literal('USER_EXIT_LOCAL_TRIAL')
@@ -191,6 +189,10 @@ export type ServerMessage =
       toolName: string;
       status: 'running' | 'done' | 'error';
       summary: string;
+    }
+  | {
+      type: 'AGENT_TRACE_UPDATE';
+      steps: AgentTraceStep[];
     }
   | {
       type: 'MOVE_PREDICTION';

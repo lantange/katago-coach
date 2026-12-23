@@ -114,7 +114,6 @@ interface GoBoardProps {
   onPendingChange: (coord: string | null) => void;
   onConfirmMove: (coord: string) => void;
   onStudyEditStone: (coord: string) => void;
-  onSelectRegion: (region: LocalRegion) => void;
   onUpdateSelection: (selection: BoardSelection | null) => void;
   onClearOverlay: () => void;
   onStepVariation: (delta: number) => void;
@@ -137,7 +136,6 @@ export const GoBoard: React.FC<GoBoardProps> = ({
   onPendingChange,
   onConfirmMove,
   onStudyEditStone,
-  onSelectRegion,
   onUpdateSelection,
   onClearOverlay,
   onStepVariation,
@@ -158,6 +156,7 @@ export const GoBoard: React.FC<GoBoardProps> = ({
     board,
     boardMode,
     localRegion,
+    localTrialAllowedPoints,
     permissions,
     lastMove,
     koPoint,
@@ -171,9 +170,8 @@ export const GoBoard: React.FC<GoBoardProps> = ({
   const isStudyMode = workspaceMode === 'study';
   const isStudySetup = isStudyMode && studyState?.subMode === 'setup';
   const isViewingVariation = activeVariation !== null;
-  const isSelectionActive = selectionTool !== null && !isViewingVariation && !permissions.canSelectRegion;
-  const isPointsDragMode =
-    permissions.canSelectRegion || (isSelectionActive && selectionTool === 'points');
+  const isSelectionActive = selectionTool !== null && !isViewingVariation;
+  const isPointsDragMode = isSelectionActive && selectionTool === 'points';
   const canEditNow =
     Boolean(permissions.canEditBoard) && !isSubmitting && !isViewingVariation && !isSelectionActive;
   const canPlayNow =
@@ -182,8 +180,15 @@ export const GoBoard: React.FC<GoBoardProps> = ({
     predictionEnabled && canPlayNow && (!isStudyMode || studyState?.subMode === 'explore');
   const isBoardInteractive = canPlayNow || canEditNow || isSelectionActive;
   const activeStoneColor = isStudyMode ? nextPlayer : userColor;
-  const isInLocalTrial = boardMode === 'local_trial' && localRegion !== null;
-  const hasVisibleRegionBox = localRegion !== null && !isViewingVariation;
+  const isInLocalTrial =
+    boardMode === 'local_trial' &&
+    ((localTrialAllowedPoints !== null && localTrialAllowedPoints.length > 0) ||
+      localRegion !== null);
+  const trialAllowedSet = useMemo(
+    () => new Set((localTrialAllowedPoints ?? []).map((c) => c.toUpperCase())),
+    [localTrialAllowedPoints]
+  );
+  const hasVisibleRegionBox = localRegion !== null && !isViewingVariation && trialAllowedSet.size === 0;
   const showHeatmap =
     Boolean(heatmap?.enabled) &&
     !isViewingVariation &&
@@ -266,7 +271,11 @@ export const GoBoard: React.FC<GoBoardProps> = ({
   const boxToRender = draftDragRegion ?? (hasVisibleRegionBox ? localRegion : null);
 
   const isCellInsideRegion = (row: number, col: number): boolean => {
-    if (!isInLocalTrial || !localRegion) return true;
+    if (!isInLocalTrial) return true;
+    if (trialAllowedSet.size > 0) {
+      return trialAllowedSet.has(pointToCoord(row, col, boardSize));
+    }
+    if (!localRegion) return true;
     const minRow = Math.min(localRegion.minRow, localRegion.maxRow);
     const maxRow = Math.max(localRegion.minRow, localRegion.maxRow);
     const minCol = Math.min(localRegion.minCol, localRegion.maxCol);
@@ -280,12 +289,8 @@ export const GoBoard: React.FC<GoBoardProps> = ({
       if (!candidate) return null;
       const pt = coordToPoint(candidate, boardSize);
       if (!pt) return null;
-      if (isInLocalTrial && localRegion) {
-        const minRow = Math.min(localRegion.minRow, localRegion.maxRow);
-        const maxRow = Math.max(localRegion.minRow, localRegion.maxRow);
-        const minCol = Math.min(localRegion.minCol, localRegion.maxCol);
-        const maxCol = Math.max(localRegion.minCol, localRegion.maxCol);
-        if (pt.row < minRow || pt.row > maxRow || pt.col < minCol || pt.col > maxCol) {
+      if (isInLocalTrial) {
+        if (!isCellInsideRegion(pt.row, pt.col)) {
           return null;
         }
       }
@@ -384,7 +389,7 @@ export const GoBoard: React.FC<GoBoardProps> = ({
   const stars = getStarPoints(boardSize);
 
   const handleCellClick = (row: number, col: number) => {
-    if (isViewingVariation || permissions.canSelectRegion) return;
+    if (isViewingVariation) return;
     if (isSubmitting) return;
 
     const coord = pointToCoord(row, col, boardSize);
@@ -508,11 +513,6 @@ export const GoBoard: React.FC<GoBoardProps> = ({
     const isSingleClick = dragStart.row === row && dragStart.col === col;
     setDragStart(null);
     setDragCurrent(null);
-
-    if (permissions.canSelectRegion) {
-      onSelectRegion(region);
-      return;
-    }
 
     // Editor selection `points` tool: single click toggles point; drag rectangle adds all points inside
     const base: BoardSelection = boardSelection

@@ -96,17 +96,40 @@ describe('Deterministic slash command interceptor (/importsgf, /next, /trial, /h
     expect(afterStudy.controlState).toBe('FREE_STUDY');
   });
 
-  it('enters region selection via /trial and exits local_trial via /trial exit', async () => {
+  it('requires BoardSelection allowedPoints for /trial, starts exact local_trial when selected, and exits via /trial exit', async () => {
+    // 1. Without selection -> clear helpful error message, stays in normal_play
+    const noSelRes = await tryHandleSlashCommand('/trial', session);
+    expect(noSelRes.handled).toBe(true);
+    if (noSelRes.handled) {
+      expect(noSelRes.ok).toBe(false);
+      expect(noSelRes.reply).toContain('未找到选区');
+    }
+    expect(session.getSnapshot().boardMode).toBe('normal_play');
+
+    // 2. Select exact allowedPoints via BoardSelection, then /trial starts local_trial directly!
+    session.setBoardSelection({
+      targetGroupCoords: [],
+      targetGroupIds: [],
+      allowedPoints: ['A9', 'B9', 'A8', 'B8', 'C8'],
+      assumedSafeGroupIds: [],
+      assumedSafeCoords: [],
+      patchStones: []
+    });
     const startRes = await tryHandleSlashCommand('/trial', session);
     expect(startRes.handled).toBe(true);
     if (startRes.handled) {
       expect(startRes.ok).toBe(true);
     }
-    expect(session.getSnapshot().controlState).toBe('REGION_SELECTING');
+    const trialSnap = session.getSnapshot();
+    expect(trialSnap.boardMode).toBe('local_trial');
+    expect(trialSnap.localTrialAllowedPoints).toEqual(['A8', 'A9', 'B8', 'B9', 'C8']);
 
-    // Confirm region & enter local_trial
-    session.enterLocalTrial({ minRow: 0, maxRow: 3, minCol: 0, maxCol: 3 });
-    expect(session.getSnapshot().boardMode).toBe('local_trial');
+    // Playing outside the exact allowedPoints (even inside bounding box: C9!) is rejected
+    await expect(session.userPlayMove('C9')).rejects.toMatchObject({ code: 'ILLEGAL_MOVE' });
+
+    // Playing inside allowedPoints succeeds
+    await session.userPlayMove('B8');
+    expect(session.getSnapshot().turn).toBe(2);
 
     const exitRes = await tryHandleSlashCommand('/trial exit', session);
     expect(exitRes.handled).toBe(true);
@@ -114,6 +137,8 @@ describe('Deterministic slash command interceptor (/importsgf, /next, /trial, /h
       expect(exitRes.ok).toBe(true);
     }
     expect(session.getSnapshot().boardMode).toBe('normal_play');
+    expect(session.getSnapshot().localTrialAllowedPoints).toBeNull();
+    expect(session.getSnapshot().turn).toBe(0);
     expect(session.getSnapshot().controlState).toBe('USER_PLAYING');
   });
 

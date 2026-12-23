@@ -5,7 +5,9 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { PatternRecord } from '@katago-coach/shared';
 import { GameSessionManager } from '../game/sessionManager.js';
 import { MockKataGoEngine } from '../katago/mockEngine.js';
+import type { KataGoEngine } from '../katago/types.js';
 import { PatternLibrary } from '../patterns/patternLibrary.js';
+import { SkillManager } from '../skills/skillManager.js';
 import { GameStorage } from '../storage/gameStorage.js';
 import { createCoachToolRegistry } from '../tools/coachTools.js';
 import { CoreToolScheduler } from '../tools/registry.js';
@@ -81,7 +83,7 @@ describe('CoachAgent v0.3 Stage 1: slim orthogonal tools, auto-unlock, read/writ
           return {
             text: '',
             functionCalls: [
-              { name: 'evaluate_position', args: {} },
+              { name: 'katago_analyze', args: {} },
               {
                 name: 'board_overlay',
                 args: {
@@ -95,7 +97,7 @@ describe('CoachAgent v0.3 Stage 1: slim orthogonal tools, auto-unlock, read/writ
               }
             ],
             rawParts: [
-              { functionCall: { name: 'evaluate_position', args: {} } },
+              { functionCall: { name: 'katago_analyze', args: {} } },
               {
                 functionCall: {
                   name: 'board_overlay',
@@ -138,6 +140,13 @@ describe('CoachAgent v0.3 Stage 1: slim orthogonal tools, auto-unlock, read/writ
     expect(snap.turn).toBe(0);
     expect(snap.annotations).toEqual([{ coord: 'E5', kind: 'circle', color: 'green' }]);
     const lastMsg = snap.chatMessages[snap.chatMessages.length - 1];
+    expect(lastMsg.source).toBe('agent');
+    expect(lastMsg.trace?.some((s) => s.kind === 'thinking')).toBe(true);
+    expect(lastMsg.trace?.filter((s) => s.kind === 'tool_call').map((s) => s.title)).toEqual([
+      'katago_analyze',
+      'board_overlay',
+      'demonstrate_variation'
+    ]);
     expect(lastMsg.variations).toHaveLength(1);
     expect(lastMsg.variations?.[0].moves).toMatchObject([
       { player: 'B', coord: 'E5' },
@@ -203,6 +212,9 @@ describe('CoachAgent v0.3 Stage 1: slim orthogonal tools, auto-unlock, read/writ
     expect(llm.calls).toBe(0);
     expect(session.getSnapshot().turn).toBe(2);
     expect(session.getSnapshot().controlState).toBe('USER_PLAYING');
+    const slashMsg = session.getSnapshot().chatMessages.at(-1);
+    expect(slashMsg?.source).toBe('slash_command');
+    expect(slashMsg?.trace).toBeUndefined();
   });
 
   it('removes legacy UI remote-control tools from the registry', () => {
@@ -218,15 +230,19 @@ describe('CoachAgent v0.3 Stage 1: slim orthogonal tools, auto-unlock, read/writ
       'manage_local_trial',
       'infer_local_region',
       'load_go_pattern',
-      'setup_board_position'
+      'setup_board_position',
+      'annotate_board',
+      'evaluate_position',
+      'simulate_line'
     ]) {
       expect(names).not.toContain(removed);
     }
+    expect(names).toHaveLength(11);
     expect(names).toEqual(
       expect.arrayContaining([
         'inspect_board',
-        'evaluate_position',
-        'simulate_line',
+        'katago_analyze',
+        'local_rollout',
         'demonstrate_variation',
         'board_overlay',
         'search_go_patterns',
@@ -237,7 +253,6 @@ describe('CoachAgent v0.3 Stage 1: slim orthogonal tools, auto-unlock, read/writ
         'ask_human'
       ])
     );
-    expect(names).not.toContain('annotate_board');
   });
 
   it('suspends on board_overlay + ask_human, preserves trajectory on resume with BoardSelection, and invalidates stale tasks on board mutation', async () => {
@@ -413,5 +428,324 @@ describe('CoachAgent v0.3 Stage 1: slim orthogonal tools, auto-unlock, read/writ
         visitSchema(decl.parameters as Record<string, unknown>, decl.name ?? 'unnamed');
       }
     }
+  });
+
+  it('executes full Stage 3 E2E life-and-death HITL flow: skill -> inspect -> katago leak -> ghost overlay + ask_human -> confirm seal -> local_exact_solve PROVED_ALIVE -> variation', async () => {
+    const skillsDir = path.resolve(process.cwd(), 'skills');
+    const skillManager = new SkillManager({ skillsDir });
+    await skillManager.load();
+
+    // Build a 9x9 corner straight-four problem on whiteboard:
+    // Row 9: . . . . B W (A9..D9 empty straight-four eye space, E9=B, F9=W)
+    // Row 8: B B B B B . (A8..E8=B, F8 EMPTY -> boundary leak at F8!)
+    // Row 7: W W W W W W (A7..F7=W)
+    // Once user confirms patching W at F8, A9..D9 is a sealed live straight-four -> PROVED_ALIVE!
+    session.enterStudyMode({ boardSize: 9, subMode: 'explore' });
+    session.studySetupPosition({
+      boardSize: 9,
+      initialPlayer: 'W',
+      komi: 0,
+      initialStones: [
+        { player: 'B', coord: 'E9' },
+        { player: 'B', coord: 'A8' },
+        { player: 'B', coord: 'B8' },
+        { player: 'B', coord: 'C8' },
+        { player: 'B', coord: 'D8' },
+        { player: 'B', coord: 'E8' },
+        { player: 'W', coord: 'F9' },
+        // F8 intentionally left empty to simulate a boundary leak!
+        { player: 'W', coord: 'F7' },
+        { player: 'W', coord: 'E7' },
+        { player: 'W', coord: 'D7' },
+        { player: 'W', coord: 'C7' },
+        { player: 'W', coord: 'B7' },
+        { player: 'W', coord: 'A7' }
+      ]
+    });
+
+    const allowedPoints = ['A9', 'B9', 'C9', 'D9'];
+    // Fake KataGo engine whose PV tries to escape through F8
+    const leakyEngine: KataGoEngine = {
+      analyze: async (req) => ({
+        response: {
+          id: req.id,
+          turnNumber: req.moves.length,
+          rootInfo: {
+            currentPlayer: req.initialPlayer ?? 'W',
+            winrate: 0.62,
+            scoreLead: 3.5,
+            visits: req.maxVisits ?? 120
+          },
+          moveInfos: [
+            {
+              move: 'B9',
+              order: 0,
+              visits: 80,
+              winrate: 0.62,
+              scoreLead: 3.5,
+              prior: 0.5,
+              pv: ['B9', 'C9', 'F8']
+            }
+          ],
+          ownership: new Array(81).fill(0.85)
+        },
+        source: 'mock_fallback',
+        usedFallback: false
+      }),
+      close: async () => {}
+    };
+
+    let observedLeak = false;
+    let observedProvedStatus = '';
+    let round = 0;
+
+    const llm: LlmClient = {
+      generate: async (req): Promise<LlmGenerateResponse> => {
+        round += 1;
+        if (round === 1) {
+          return {
+            text: '',
+            functionCalls: [
+              { name: 'load_skill', args: { name: 'life-and-death-proof' } },
+              {
+                name: 'inspect_board',
+                args: {
+                  features: ['groups', 'benson', 'region_topology'],
+                  allowedPoints,
+                  targetCoords: ['B8']
+                }
+              }
+            ],
+            rawParts: [
+              { functionCall: { name: 'load_skill', args: { name: 'life-and-death-proof' } } },
+              {
+                functionCall: {
+                  name: 'inspect_board',
+                  args: {
+                    features: ['groups', 'benson', 'region_topology'],
+                    allowedPoints,
+                    targetCoords: ['B8']
+                  }
+                }
+              }
+            ]
+          };
+        }
+        if (round === 2) {
+          return {
+            text: '',
+            functionCalls: [
+              {
+                name: 'katago_analyze',
+                args: {
+                  allowedPoints,
+                  targetCoords: ['B8'],
+                  useTsumegoFrame: true,
+                  maxVisits: 120
+                }
+              }
+            ],
+            rawParts: [
+              {
+                functionCall: {
+                  name: 'katago_analyze',
+                  args: {
+                    allowedPoints,
+                    targetCoords: ['B8'],
+                    useTsumegoFrame: true,
+                    maxVisits: 120
+                  }
+                }
+              }
+            ]
+          };
+        }
+        if (round === 3) {
+          // Verify katago_analyze actually flagged boundaryLeak at F8!
+          const lastParts = req.contents[req.contents.length - 1]?.parts ?? [];
+          const kaResp = lastParts.find(
+            (p) => 'functionResponse' in p && p.functionResponse?.name === 'katago_analyze'
+          );
+          if (kaResp && 'functionResponse' in kaResp && kaResp.functionResponse) {
+            const payload = kaResp.functionResponse.response as {
+              result?: { data?: { boundaryLeak?: { detected?: boolean; leakedAt?: { coord?: string } } } };
+            };
+            observedLeak =
+              payload.result?.data?.boundaryLeak?.detected === true &&
+              payload.result?.data?.boundaryLeak?.leakedAt?.coord === 'F8';
+          }
+          return {
+            text: '',
+            functionCalls: [
+              {
+                name: 'board_overlay',
+                args: {
+                  ghostStones: [{ player: 'W', coord: 'F8' }],
+                  highlightedPoints: ['F8'],
+                  caption: '提议在 F8 临时补一颗白子堵死边界漏风口'
+                }
+              },
+              {
+                name: 'ask_human',
+                args: {
+                  question: 'KataGo 推演第 3 手试图从 F8 跑出边界，要不要在 F8 临时补一颗白子堵死后调用精确求解器出完整证明？',
+                  options: [{ id: 'seal_f8', label: '在 F8 补白子并运行精确求解' }],
+                  expectBoardInput: 'selection'
+                }
+              }
+            ],
+            rawParts: [
+              {
+                functionCall: {
+                  name: 'board_overlay',
+                  args: {
+                    ghostStones: [{ player: 'W', coord: 'F8' }],
+                    highlightedPoints: ['F8'],
+                    caption: '提议在 F8 临时补一颗白子堵死边界漏风口'
+                  }
+                }
+              },
+              {
+                functionCall: {
+                  name: 'ask_human',
+                  args: {
+                    question: 'KataGo 推演第 3 手试图从 F8 跑出边界，要不要在 F8 临时补一颗白子堵死后调用精确求解器出完整证明？',
+                    options: [{ id: 'seal_f8', label: '在 F8 补白子并运行精确求解' }],
+                    expectBoardInput: 'selection'
+                  }
+                }
+              }
+            ]
+          };
+        }
+        if (round === 4) {
+          // Resumed after human confirmed W at F8 -> run exact solver script!
+          return {
+            text: '',
+            functionCalls: [
+              {
+                name: 'run_skill_script',
+                args: {
+                  skillName: 'life-and-death-proof',
+                  scriptName: 'local_exact_solve.mjs',
+                  input: {
+                    allowedPoints,
+                    targetCoords: ['B8'],
+                    patchStones: [{ player: 'W', coord: 'F8' }],
+                    assumedSafeGroupIds: ['W_F9', 'W_A7']
+                  }
+                }
+              }
+            ],
+            rawParts: [
+              {
+                functionCall: {
+                  name: 'run_skill_script',
+                  args: {
+                    skillName: 'life-and-death-proof',
+                    scriptName: 'local_exact_solve.mjs',
+                    input: {
+                      allowedPoints,
+                      targetCoords: ['B8'],
+                      patchStones: [{ player: 'W', coord: 'F8' }],
+                      assumedSafeGroupIds: ['W_F9', 'W_A7']
+                    }
+                  }
+                }
+              }
+            ]
+          };
+        }
+        if (round === 5) {
+          const lastParts = req.contents[req.contents.length - 1]?.parts ?? [];
+          const scriptResp = lastParts.find(
+            (p) => 'functionResponse' in p && p.functionResponse?.name === 'run_skill_script'
+          );
+          if (scriptResp && 'functionResponse' in scriptResp && scriptResp.functionResponse) {
+            const payload = scriptResp.functionResponse.response as {
+              result?: { data?: { status?: string } };
+            };
+            observedProvedStatus = payload.result?.data?.status ?? '';
+          }
+          return {
+            text: '',
+            functionCalls: [
+              {
+                name: 'demonstrate_variation',
+                args: {
+                  title: '直四净活证明',
+                  moves: ['B9', 'C9'],
+                  description: '无论白点哪一处，黑下另一处即成两眼净活'
+                }
+              }
+            ],
+            rawParts: [
+              {
+                functionCall: {
+                  name: 'demonstrate_variation',
+                  args: {
+                    title: '直四净活证明',
+                    moves: ['B9', 'C9'],
+                    description: '无论白点哪一处，黑下另一处即成两眼净活'
+                  }
+                }
+              }
+            ]
+          };
+        }
+        return {
+          text: '严格证明（PROVED_ALIVE）：在 E8 封口前提下，角上黑棋直四即使白先也能无条件净活。',
+          functionCalls: [],
+          rawParts: [
+            { text: '严格证明（PROVED_ALIVE）：在 E8 封口前提下，角上黑棋直四即使白先也能无条件净活。' }
+          ]
+        };
+      }
+    };
+
+    const registry = createCoachToolRegistry();
+    const scheduler = new CoreToolScheduler(registry);
+    const agent = new CoachAgent({
+      session,
+      katagoEngine: leakyEngine,
+      skillManager,
+      registry,
+      scheduler,
+      llmClient: llm,
+      maxToolRounds: 8
+    });
+
+    // Step 1: User asks to prove corner life-and-death -> suspends at ask_human after leak detection
+    await agent.handleUserMessage('帮我严格证明左上角黑棋是活棋');
+    expect(observedLeak).toBe(true);
+    expect(session.getSnapshot().controlState).toBe('AWAITING_HUMAN_INPUT');
+    expect(session.getSnapshot().boardOverlay?.ghostStones).toEqual([{ player: 'W', coord: 'F8' }]);
+
+    const qId = session.getSnapshot().pendingHumanQuestion!.questionId;
+
+    // Step 2: User confirms sealing W at F8 and submits
+    session.setBoardSelection({
+      targetGroupCoords: ['B8'],
+      targetGroupIds: ['B_A8'],
+      allowedPoints,
+      assumedSafeGroupIds: ['W_F9', 'W_A7'],
+      assumedSafeCoords: ['F9', 'A7'],
+      patchStones: [{ player: 'W', coord: 'F8' }]
+    });
+    await agent.resumeHumanQuestion({
+      questionId: qId,
+      selectedOptionIds: ['seal_f8'],
+      includeBoardSelection: true
+    });
+
+    // Step 3: Verify exact proof succeeded and variation card pushed!
+    expect(observedProvedStatus).toBe('PROVED_ALIVE');
+    const finalSnap = session.getSnapshot();
+    expect(finalSnap.controlState).toBe('FREE_STUDY');
+    const finalMsg = finalSnap.chatMessages.at(-1);
+    expect(finalMsg?.content).toContain('PROVED_ALIVE');
+    expect(finalMsg?.variations).toHaveLength(1);
+    // Original whiteboard stones untouched (F8 is still empty on the real whiteboard!)
+    expect(finalSnap.initialStones.some((s) => s.coord === 'F8')).toBe(false);
   });
 });

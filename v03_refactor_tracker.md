@@ -20,13 +20,13 @@
 
 ## 1. 总进度看板
 
-**当前指针**：`Stage 2` ✅ 已完成 → 下一步：细化并启动 `Stage 3`
+**当前指针**：`Stage 1`–`Stage 3` ✅ 全部完成（核心架构重构收官）；`Stage 4` ⏳ 远期按需演进
 
 | 阶段 | 主题 | 状态 | 关键 Commit | 细化状态 |
 | :--- | :--- | :---: | :--- | :--- |
-| **Stage 1** | 编辑器 Go AST / Benson + `inspect_board` + 工具瘦身 + 思考自动锁 + 斜杠命令（+ 联想 + Colab 释放） | ✅ 已完成 | 已提交（Stage 1+2 合并提交） | ✅ 已细化并执行完毕 |
-| **Stage 2** | 全量 `BoardSelection` + `board_overlay` + 通用 `ask_human` / 跨轮续跑 + Skill 内核与首批 5 个 Skill | ✅ 已完成 | 已提交（Stage 1+2 合并提交，93/93 测试全绿） | ✅ 已细化并执行完毕 |
-| **Stage 3** | 沙盒 `katago_analyze` + `local_rollout` + Tsumego Frame / 轻量 Alpha-Beta 脚本 + 死活闭环验收 | 🔜 下一步 | — | 待启动前细化 |
+| **Stage 1** | 编辑器 Go AST / Benson + `inspect_board` + 工具瘦身 + 思考自动锁 + 斜杠命令（+ 联想 + Colab 释放） | ✅ 已完成 | `868f153` | ✅ 已细化并执行完毕 |
+| **Stage 2** | 全量 `BoardSelection` + `board_overlay` + 通用 `ask_human` / 跨轮续跑 + Skill 内核与首批 5 个 Skill（+ `/trial` 合一 + 活动过程时间线） | ✅ 已完成 | `868f153` + 待提交 | ✅ 已细化并执行完毕 |
+| **Stage 3** | 沙盒 `katago_analyze` + `local_rollout` + Tsumego Frame / 轻量 Alpha-Beta 脚本 + 死活闭环验收 | ✅ 已完成 | 待提交 | ✅ 已细化并执行完毕 |
 | **Stage 4** | df-pn / GoTools 升级 + 可选可编辑多分支树 + 专项 Skill 扩充 | ⏳ 远期 | — | 远期按需 |
 
 ### 冻结 / 保持不动清单（重构期间勿破坏）
@@ -126,12 +126,35 @@
 - [x] 补齐单测：`skillManager.test.ts`（加载/越权拦截/脚本 JSON 进出/超时 `TIMEOUT`）、`coachAgent.test.ts`（`board_overlay` + `ask_human` 挂起续跑 + `boardHash` 变更防串台 + `BoardSelection` 上下文注入）、`app.test.ts`（WS 选区同步与棋块 ID 归一）。
 - [x] `pnpm build && pnpm typecheck && pnpm test` 全绿（19 个测试文件，93/93 项通过），回写本看板。
 
-### Stage 3：沙盒计算原语 + 标杆死活场景端到端验收
-> *待 Stage 2 验收后细化*
-- 融合重构沙盒版 `katago_analyze`（支持 `moves`/`patchStones`/`allowedPoints`/Tsumego Frame/`boundaryLeak` 诊断）；
-- 实现独立高频原语 `local_rollout`（双 pass / 提劫无本身劫 / ownership 收敛 / 每步过 Benson / 最大步数）；
-- 在 `skills/life-and-death-proof/scripts/` 落地 Tsumego Frame 构造脚本 + 一期轻量局部 Alpha-Beta 求解脚本（≤10~12 空点，~2s 超时诚实返回）；
-- 端到端验收完整死活 HITL 商量闭环（Benson → 边界与外墙协商 → KataGo+Frame 漏风提示 → 补子确认 → `local_rollout`/轻量精确证明/超界诚实放弃）。
+### Stage 3：沙盒计算原语 + 精确求解脚本 + 死活标杆验收 【✅ 已完成】
+
+#### S3.1 确定性 Tsumego Frame 构造器与预置脚本
+- [x] 在 `packages/core/src/analyzer/tsumegoFrame.ts` 实现确定性 `applyTsumegoFrame(board, options)`：在保护局部问题框（含安全边距）的前提下，于外部棋盘生成黑白大致均衡且自带两眼活棋框架的外围盘面，严格通过 `findZeroLibertyCoords` 无 0 气校验。
+- [x] 同步在 `skills/life-and-death-proof/scripts/tsumego_frame.mjs` 提供可独立调用的预置脚本版本。
+
+#### S3.2 沙盒化 `katago_analyze` 原语（融合替换旧 `evaluate_position` + `simulate_line`）
+- [x] 新增 `packages/core/src/tools/katagoAnalyze.ts`：
+  - 支持 `moves`（假设着法 + 自动算 `scoreDeltaForMover`）、`patchStones`（临时补/删子）、`allowedPoints`（精确双向限区）、`targetCoords`（目标棋块归属度与存亡初判）、`useTsumegoFrame`、`maxVisits`；
+  - 无沙盒覆盖时自动复用同盘面缓存；
+  - 诚实契约与结构化诊断：`level: 'HEURISTIC'`、前置假设回显、**逃逸漏风检测 `boundaryLeak`**（检测 PV 是否跑出选区或踩中静态漏风口）、`koDetected`、`ownershipUncertain`。
+- [x] 在 `packages/core/src/tools/coachTools.ts` 用 `katago_analyze` 正式替换旧 `evaluate_position` + `simulate_line`（全量核心原语精准对齐终版 **11 个**）。
+
+#### S3.3 独立高频原语 `local_rollout`
+- [x] 新增 `packages/core/src/tools/localRollout.ts`：
+  - 基于精确 `allowedPoints`（支持自动读取 `boardSelection.allowedPoints`）执行后台沙盒 AI vs AI 局部连续推演；
+  - 实现五重终止条件：① `BENSON_PROVED_ALIVE`（每步过 Benson，一旦目标块物理成两眼立刻结案并给真眼证据）；② `DOUBLE_PASS`；③ `KO_NO_LOCAL_THREAT`（提劫后对方无本身劫停着时立即定格打劫）；④ `KO_REPETITION`（局部哈希循环）；⑤ `OWNERSHIP_CONVERGED`（连续两手框内 `|ownership| >= 0.90` 且归属不变）；⑥ `MAX_PLIES_REACHED`（诚实兜底 `INCONCLUSIVE`）；
+  - 输出完整可步进推演序列（带战术字幕，可直接喂给 `demonstrate_variation`）与框内局部目数得失。
+
+#### S3.4 一期轻量局部 Alpha-Beta 精确求解脚本 + Skill 文档同步
+- [x] 新增 `skills/life-and-death-proof/scripts/local_exact_solve.mjs`（零依赖 Node ESM，经 `run_skill_script` 白名单调用）：
+  - 严格前置门控（封闭性、目标棋块外部气检查 `TARGET_HAS_EXTERNAL_LIBERTIES`、空点上限 `maxEmptyPoints` 默认 12）→ 不满足秒退 `PRECONDITION_NOT_MET`；
+  - 纯规则局部 Alpha-Beta + 置换表 + 完整 David Benson (1976) 活棋剪枝 + `assumedSafeGroupIds` 绝对外墙 + 双界劫争求解（`koOwner=attacker` / `koOwner=defender` 精准区分净活/净死/打劫）+ 时间预算超时诚实返回 `TIMEOUT`；
+  - 成功时输出 `level: 'PROVED'`、`status: 'PROVED_ALIVE' | 'PROVED_DEAD' | 'PROVED_KO'`、`bestFirstMove`、`proofLine` 及前置假设。
+- [x] 更新 `skills/always-on.md` 及 `life-and-death-proof`、`local-endgame-rollout`、`move-and-position-review` 全部指向终版 11 个原语与新预置脚本；更新 `coachAgent.ts` 轨迹摘要支持 `katago_analyze` 与 `local_rollout`。
+
+#### S3.5 Stage 3 单测、标杆死活 HITL 端到端验收与看板收官
+- [x] 补齐 `tsumegoFrame.test.ts`、`katagoAnalyze.test.ts`、`localRollout.test.ts`、`localExactSolve.test.ts` 以及 `coachAgent.test.ts` 完整标杆死活 HITL 端到端集成测试（`load_skill` → `inspect_board` → `katago_analyze` 漏风检出 → `board_overlay` + `ask_human` 补子确认 → `local_exact_solve.mjs` `PROVED_ALIVE` → `demonstrate_variation` 证明卡片）。
+- [x] `pnpm build && pnpm typecheck && pnpm test` 全绿（23 个测试文件，108/108 项通过），回写本看板。
 
 ### Stage 4：后续按需演进
 - `life-and-death-proof` 脚本无痛升级为强力 df-pn / 外部 GoTools 求解器；
@@ -161,3 +184,6 @@ pnpm build
 | 2026-12-23 | Stage 1 | 斜杠命令拦截放在 `CoachAgent.handleUserMessage` 最前端（在加锁与 LLM 校验之前） | 兼顾 WebSocket 与单测调用，无 API Key 时 `/importsgf`、`/next`、`/trial`、`/help` 也可正常使用 |
 | 2026-12-23 | Stage 2 | `AWAITING_HUMAN_INPUT` 态下保持左盘开放落子/编辑，由 `sessionManager.emitState()` 集中检查 `boardHash` 变更并广播 `boardMutated` | 用户可随时放弃协商直接下棋，旧挂起任务与叠加层 100% 自动作废、绝不串台 |
 | 2026-12-23 | Stage 2 | `CoachAgent` 在同一轮 LLM 输出中若并行调用 `board_overlay` + `ask_human`，先执行其他工具再原地挂起并暂存 `deferredResponseParts` | 完美支持“先在左盘画拟补子/空点提议，再停下来问用户”的一步式流畅体验 |
+| 2026-12-23 | Stage 2（收尾优化） | 彻底移除旧 `REGION_SELECTING` 拉框状态机，将 `/trial` 与 `BoardSelection.allowedPoints` 合一（无选区时提示先用「选区工具」选空点范围，有选区直接按精确点集开局部试炼）；选区栏默认折叠「高级前提 ▸」并附动态操作提示 | 消除“空点范围”与“局部试炼”的概念重叠，不增额外冗余按钮 |
+| 2026-12-23 | Stage 2（收尾优化） | 新增类 Gemini CLI 实时与历史可折叠 Agent 活动时间线（`AGENT_TRACE_UPDATE`）以及消息来源徽章（`⚡ 快捷命令` / `ℹ️ 系统提示` / `🤖 AI 教练 Agent`） | 用户可直观分辨确定性快捷命令、系统通知与 LLM Agent 的思考及工具调用链路 |
+| 2026-12-23 | Stage 3 | `local_exact_solve.mjs` 采用经典双界劫争求解（`koOwner=Attacker` + `koOwner=Defender`）并额外检查目标棋块选区外未封堵的气（`TARGET_HAS_EXTERNAL_LIBERTIES`），Benson 剪枝严格要求区域所有邻接防守棋块均在 `aliveBlocks` 内 | 彻底杜绝假眼/劫眼误判成活，以及漏算外部气导致的假活证明 |

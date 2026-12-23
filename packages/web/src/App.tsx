@@ -47,6 +47,7 @@ export const App: React.FC = () => {
     savedGames,
     toast,
     toolStatus,
+    liveAgentTrace,
     activeVariation,
     predictionEnabled,
     predictionVisits,
@@ -75,7 +76,6 @@ export const App: React.FC = () => {
     loadGame,
     sendChat,
     selectChoice,
-    selectRegion,
     exitLocalTrial,
     enterStudy,
     returnToMatch,
@@ -102,6 +102,7 @@ export const App: React.FC = () => {
   const [modal, setModal] = useState<ModalFlow>(null);
   const [backendStatus, setBackendStatus] = useState<KataGoBackendStatus | null>(null);
   const [visitsDraft, setVisitsDraft] = useState<string>(String(predictionVisits));
+  const [showAdvancedSelection, setShowAdvancedSelection] = useState<boolean>(false);
 
   useEffect(() => {
     setVisitsDraft(String(predictionVisits));
@@ -590,63 +591,87 @@ export const App: React.FC = () => {
 
         {selectionTool && (
           <div className="selection-toolbar" role="toolbar" aria-label="编辑器选区工具">
-            <span className="selection-toolbar-title">🎯 选区：</span>
-            <button
-              className={`btn btn-xs ${selectionTool === 'points' ? 'btn-active' : ''}`}
-              onClick={() => setSelectionTool('points')}
-              title="拖动框选或单击逐点增减允许落子空点"
-            >
-              空点范围 ({state.boardSelection?.allowedPoints.length ?? 0})
-            </button>
-            <button
-              className={`btn btn-xs ${selectionTool === 'target_group' ? 'btn-active' : ''}`}
-              onClick={() => setSelectionTool('target_group')}
-              title="点击任意棋子选中整块目标棋"
-            >
-              目标棋块 ({state.boardSelection?.targetGroupIds.length ?? 0})
-            </button>
-            <button
-              className={`btn btn-xs ${selectionTool === 'safe_group' ? 'btn-active' : ''}`}
-              onClick={() => setSelectionTool('safe_group')}
-              title="点击外围棋子标记为确认安全外墙"
-            >
-              安全外墙 ({state.boardSelection?.assumedSafeGroupIds.length ?? 0})
-            </button>
-            <button
-              className={`btn btn-xs ${selectionTool === 'patch_B' ? 'btn-active' : ''}`}
-              onClick={() => setSelectionTool('patch_B')}
-              title="在空点添加/取消临时拟补黑子（不改主棋谱）"
-            >
-              拟补黑
-            </button>
-            <button
-              className={`btn btn-xs ${selectionTool === 'patch_W' ? 'btn-active' : ''}`}
-              onClick={() => setSelectionTool('patch_W')}
-              title="在空点添加/取消临时拟补白子（不改主棋谱）"
-            >
-              拟补白
-            </button>
-            <button
-              className="btn btn-xs"
-              disabled={!state.boardSelection}
-              onClick={() => updateSelection(null)}
-            >
-              清空
-            </button>
-            {state.pendingHumanQuestion?.expectBoardInput === 'selection' && (
+            <div className="selection-toolbar-row">
+              <span className="selection-toolbar-title">🎯 选区：</span>
               <button
-                className="btn btn-primary btn-xs"
-                onClick={() => {
-                  respondHumanQuestion({
-                    questionId: state.pendingHumanQuestion!.questionId,
-                    includeBoardSelection: true
-                  });
-                  setSelectionTool(null);
-                }}
+                className={`btn btn-xs ${selectionTool === 'points' ? 'btn-active' : ''}`}
+                onClick={() => setSelectionTool('points')}
+                title="拖动框选或单击逐点增减允许落子空点"
               >
-                提交选区给教练
+                空点范围 ({state.boardSelection?.allowedPoints.length ?? 0})
               </button>
-            )}
+              <button
+                className={`btn btn-xs ${selectionTool === 'target_group' ? 'btn-active' : ''}`}
+                onClick={() => setSelectionTool('target_group')}
+                title="点击任意棋子选中整块目标棋"
+              >
+                目标棋块 ({state.boardSelection?.targetGroupIds.length ?? 0})
+              </button>
+              <button
+                className={`btn btn-xs ${showAdvancedSelection ? 'btn-active' : ''}`}
+                onClick={() => setShowAdvancedSelection((v) => !v)}
+                title="展开/收起死活证明高级前提（安全外墙、临时拟补子）"
+              >
+                高级前提 {showAdvancedSelection ? '▾' : '▸'}
+              </button>
+              {showAdvancedSelection && (
+                <>
+                  <button
+                    className={`btn btn-xs ${selectionTool === 'safe_group' ? 'btn-active' : ''}`}
+                    onClick={() => setSelectionTool('safe_group')}
+                    title="点击外围棋子标记为确认安全外墙"
+                  >
+                    安全外墙 ({state.boardSelection?.assumedSafeGroupIds.length ?? 0})
+                  </button>
+                  <button
+                    className={`btn btn-xs ${selectionTool === 'patch_B' ? 'btn-active' : ''}`}
+                    onClick={() => setSelectionTool('patch_B')}
+                    title="在空点添加/取消临时拟补黑子（不改主棋谱）"
+                  >
+                    拟补黑
+                  </button>
+                  <button
+                    className={`btn btn-xs ${selectionTool === 'patch_W' ? 'btn-active' : ''}`}
+                    onClick={() => setSelectionTool('patch_W')}
+                    title="在空点添加/取消临时拟补白子（不改主棋谱）"
+                  >
+                    拟补白
+                  </button>
+                </>
+              )}
+              <button
+                className="btn btn-xs"
+                disabled={!state.boardSelection}
+                onClick={() => updateSelection(null)}
+              >
+                清空
+              </button>
+              {state.pendingHumanQuestion?.expectBoardInput === 'selection' && (
+                <button
+                  className="btn btn-primary btn-xs"
+                  onClick={() => {
+                    respondHumanQuestion({
+                      questionId: state.pendingHumanQuestion!.questionId,
+                      includeBoardSelection: true
+                    });
+                    setSelectionTool(null);
+                  }}
+                >
+                  提交选区给教练
+                </button>
+              )}
+            </div>
+            <div className="selection-toolbar-hint">
+              {selectionTool === 'points'
+                ? '拖动框选或单击逐点增减允许落子的范围（实战选好后可输入 /trial 开启局部试炼）'
+                : selectionTool === 'target_group'
+                  ? '点击棋盘上任意一颗子，选中整块要研究的棋'
+                  : selectionTool === 'safe_group'
+                    ? '点击外围棋子，标记为“绝对安全、不会被打破的外墙”'
+                    : selectionTool === 'patch_B'
+                      ? '点击空点放置/取消临时假设黑子（不改动真实棋谱）'
+                      : '点击空点放置/取消临时假设白子（如临时堵住漏风口，不改动真实棋谱）'}
+            </div>
           </div>
         )}
 
@@ -664,7 +689,6 @@ export const App: React.FC = () => {
             onPendingChange={setPendingCoord}
             onConfirmMove={playMove}
             onStudyEditStone={(coord) => studyEditStone(coord)}
-            onSelectRegion={selectRegion}
             onUpdateSelection={updateSelection}
             onClearOverlay={clearOverlay}
             onStepVariation={stepVariation}
@@ -927,6 +951,7 @@ export const App: React.FC = () => {
       <ChatPanel
         state={state}
         toolStatus={toolStatus}
+        liveAgentTrace={liveAgentTrace}
         onSendMessage={sendChat}
         onSelectChoice={selectChoice}
         onRespondHumanQuestion={respondHumanQuestion}

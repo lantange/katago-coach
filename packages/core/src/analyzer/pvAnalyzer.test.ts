@@ -161,7 +161,7 @@ describe('M2.1.5: PV tactical analyzer, move ownership diff & eval cache', () =>
       await rm(tmpDir, { recursive: true, force: true });
     });
 
-    it('reuses same-position cache on repeated evaluate_position without extra KataGo calls', async () => {
+    it('reuses same-position cache on repeated katago_analyze without extra KataGo calls', async () => {
       const session = new GameSessionManager({
         storage,
         katagoEngine: spyEngine,
@@ -174,16 +174,16 @@ describe('M2.1.5: PV tactical analyzer, move ownership diff & eval cache', () =>
 
       session.enterAgentConversation('先帮我看看局面');
 
-      // 1. First evaluate_position hits KataGo (1 call) with includeMovesOwnership: true
-      const r1 = await scheduler.schedule('evaluate_position', {}, { session, katagoEngine: spyEngine, collector });
+      // 1. First katago_analyze hits KataGo (1 call) with includeMovesOwnership: true
+      const r1 = await scheduler.schedule('katago_analyze', {}, { session, katagoEngine: spyEngine, collector });
       expect(r1.ok).toBe(true);
       expect(r1.data?.fromCache).toBe(false);
       expect(analyzeCalls).toHaveLength(1);
       expect(analyzeCalls[0].includeMovesOwnership).toBe(true);
       expect(Array.isArray(r1.data?.topPvAnalyses)).toBe(true);
 
-      // 2. Second evaluate_position on exact same board hits cache (STILL 1 call!)
-      const r2 = await scheduler.schedule('evaluate_position', {}, { session, katagoEngine: spyEngine, collector });
+      // 2. Second katago_analyze on exact same board hits cache (STILL 1 call!)
+      const r2 = await scheduler.schedule('katago_analyze', {}, { session, katagoEngine: spyEngine, collector });
       expect(r2.ok).toBe(true);
       expect(r2.data?.fromCache).toBe(true);
       expect(analyzeCalls).toHaveLength(1);
@@ -207,12 +207,12 @@ describe('M2.1.5: PV tactical analyzer, move ownership diff & eval cache', () =>
         expect(analyzed.annotations[1]).toMatchObject({ kind: 'label', color: 'blue', text: '2' });
       }
 
-      // Subsequent Agent evaluate_position on this whiteboard hits cache with 0 extra KataGo calls!
+      // Subsequent Agent katago_analyze on this whiteboard hits cache with 0 extra KataGo calls!
       const registry = createCoachToolRegistry();
       const scheduler = new CoreToolScheduler(registry);
       const collector: ToolTurnCollector = { variations: [], choices: [] };
       session.enterAgentConversation('1和2有什么区别？');
-      const evalRes = await scheduler.schedule('evaluate_position', {}, { session, katagoEngine: spyEngine, collector });
+      const evalRes = await scheduler.schedule('katago_analyze', {}, { session, katagoEngine: spyEngine, collector });
       expect(evalRes.ok).toBe(true);
       expect(evalRes.data?.fromCache).toBe(true);
       expect(analyzeCalls).toHaveLength(1);

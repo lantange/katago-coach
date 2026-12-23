@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import {
   getOpponentProfileLabel,
   type AgentChoice,
+  type AgentTraceStep,
   type BoardAnnotation,
   type BoardOverlay,
   type BoardSelection,
@@ -10,6 +11,7 @@ import {
   BoardSize,
   CellState,
   ChatMessage,
+  type ChatMessageSource,
   DeadStoneInfo,
   GameResult,
   HeatmapData,
@@ -50,6 +52,7 @@ import { buildBoardModel } from '../analyzer/boardModel.js';
 import type { GameStorage } from '../storage/gameStorage.js';
 import {
   buildBidirectionalAllowMoves,
+  buildBidirectionalAllowMovesFromCoords,
   regionToCoords,
   type KataGoEngine
 } from '../katago/types.js';
@@ -113,6 +116,7 @@ export interface AiMoveContext {
   board: ReturnType<GameTree['getBoardClone']>;
   prevBoardHashBeforeOpponent: string | null;
   localRegion: LocalRegion | null;
+  localAllowedPoints?: string[] | null;
 }
 
 export type AiMoveProvider = (ctx: AiMoveContext) => Promise<MoveCoord>;
@@ -170,7 +174,7 @@ interface EphemeralStudyContext {
   komi: number;
   subMode: StudySubMode;
   brush: StudyBrush;
-  controlState: 'FREE_STUDY' | 'AGENT_RUNNING' | 'AWAITING_HUMAN_INPUT' | 'REGION_SELECTING';
+  controlState: 'FREE_STUDY' | 'AGENT_RUNNING' | 'AWAITING_HUMAN_INPUT';
   annotations: BoardAnnotation[];
   boardSelection: BoardSelection | null;
   boardOverlay: BoardOverlay | null;
@@ -193,6 +197,7 @@ export interface PositionAnalysisCacheEntry {
   boardHash: string;
   maxVisits: number;
   summary: PositionEvalSummary;
+  ownership?: number[];
   ownershipReport: OwnershipReport | null;
   moveOwnershipDiffs: MoveOwnershipDiff[];
   topPvAnalyses: Array<{ move: string; analysis: PvAnalysisResult }>;
@@ -255,6 +260,7 @@ export function buildPositionAnalysisEntry(options: {
     boardHash,
     maxVisits,
     summary,
+    ownership: katagoResult.response.ownership,
     ownershipReport,
     moveOwnershipDiffs,
     topPvAnalyses
@@ -364,6 +370,7 @@ export class GameSessionManager extends EventEmitter {
   private pendingHumanQuestion: PendingHumanQuestion | null = null;
   private lastEmittedBoardSignature = '';
   private localRegion: LocalRegion | null = null;
+  private localTrialAllowedPoints: string[] | null = null;
   private localTrialBaseTurn: number | null = null;
   private evaluation: PositionEvalSummary | null = null;
   private cachedTurnEvals = new Map<number, PositionEvalSummary>();
@@ -513,8 +520,6 @@ export class GameSessionManager extends EventEmitter {
       let lockReason: string | undefined;
       if (study.controlState === 'AGENT_RUNNING') {
         lockReason = '教练正在思考与分析中...';
-      } else if (study.controlState === 'REGION_SELECTING') {
-        lockReason = '请在棋盘上框选局部区域';
       } else if (this.isViewingVariation) {
         lockReason = '正在预览变化图（只读）';
       }
@@ -526,7 +531,6 @@ export class GameSessionManager extends EventEmitter {
         canPass: isFree && study.subMode === 'explore',
         canUndo: isFree && study.subMode === 'explore' && study.tree.turn > 0,
         canRedo: isFree && study.subMode === 'explore' && study.redoMoves.length > 0,
-        canSelectRegion: study.controlState === 'REGION_SELECTING',
         canEditBoard: isFree && study.subMode === 'setup',
         lockReason
       };
@@ -541,8 +545,6 @@ export class GameSessionManager extends EventEmitter {
       lockReason = 'AI 思考中';
     } else if (this.controlState === 'AGENT_RUNNING') {
       lockReason = '教练正在思考与分析中...';
-    } else if (this.controlState === 'REGION_SELECTING') {
-      lockReason = '请在棋盘上框选局部区域';
     } else if (this.isViewingVariation) {
       lockReason = '正在预览变化图（只读）';
     } else if (!isUserTurn) {
@@ -568,7 +570,6 @@ export class GameSessionManager extends EventEmitter {
       canPass: canPlayMove,
       canUndo: canPlayMove && hasCompletedUserTurnPair,
       canRedo: false,
-      canSelectRegion: this.controlState === 'REGION_SELECTING',
       canEditBoard: false,
       lockReason
     };
@@ -622,6 +623,7 @@ export class GameSessionManager extends EventEmitter {
             }
           : null,
         localRegion: null,
+        localTrialAllowedPoints: null,
         localTrialBaseTurn: null,
         evaluation: study.evaluation
           ? {
@@ -668,6 +670,9 @@ export class GameSessionManager extends EventEmitter {
           }
         : null,
       localRegion: this.localRegion ? { ...this.localRegion } : null,
+      localTrialAllowedPoints: this.localTrialAllowedPoints
+        ? [...this.localTrialAllowedPoints]
+        : null,
       localTrialBaseTurn: this.localTrialBaseTurn,
       evaluation: this.evaluation
         ? {
@@ -710,9 +715,12 @@ export class GameSessionManager extends EventEmitter {
 
   private async selectMoveViaKataGo(ctx: AiMoveContext): Promise<MoveCoord> {
     if (!this.katagoEngine) return defaultM1AiMoveProvider(ctx);
-    const allowMoves = ctx.localRegion
-      ? buildBidirectionalAllowMoves(ctx.boardSize, ctx.localRegion, 12)
-      : undefined;
+    const allowMoves =
+      ctx.localAllowedPoints && ctx.localAllowedPoints.length > 0
+        ? buildBidirectionalAllowMovesFromCoords(ctx.localAllowedPoints, 12)
+        : ctx.localRegion
+          ? buildBidirectionalAllowMoves(ctx.boardSize, ctx.localRegion, 12)
+          : undefined;
     const useHumanSl = this.opponentProfile !== 'superhuman' && this.hasHumanModel;
 
     const initialStonesTuple =
@@ -750,7 +758,10 @@ export class GameSessionManager extends EventEmitter {
 
     if (useHumanSl && result.response.humanPolicy) {
       let legal = listLegalMoves(ctx.board, ctx.nextPlayer, ctx.prevBoardHashBeforeOpponent);
-      if (ctx.localRegion) {
+      if (ctx.localAllowedPoints && ctx.localAllowedPoints.length > 0) {
+        const allowedSet = new Set(ctx.localAllowedPoints);
+        legal = legal.filter((c) => allowedSet.has(c));
+      } else if (ctx.localRegion) {
         const regionSet = new Set(regionToCoords(ctx.boardSize, ctx.localRegion));
         legal = legal.filter((c) => regionSet.has(c));
       }
@@ -964,8 +975,14 @@ export class GameSessionManager extends EventEmitter {
     const upperCoord = options.coord.toUpperCase();
     const activeRegion =
       this.workspaceMode === 'match' && this.boardMode === 'local_trial' ? this.localRegion : null;
+    const activeAllowedPoints =
+      this.workspaceMode === 'match' && this.boardMode === 'local_trial'
+        ? this.localTrialAllowedPoints
+        : null;
 
-    if (activeRegion && !isCoordInRegion(upperCoord, activeTree.boardSize, activeRegion)) {
+    if (activeAllowedPoints && !activeAllowedPoints.includes(upperCoord)) {
+      throw new SessionError('ILLEGAL_MOVE', '局部试炼模式下只能预测选区内的着法');
+    } else if (!activeAllowedPoints && activeRegion && !isCoordInRegion(upperCoord, activeTree.boardSize, activeRegion)) {
       throw new SessionError('ILLEGAL_MOVE', '局部试炼模式下只能预测高亮框内的着法');
     }
 
@@ -996,9 +1013,12 @@ export class GameSessionManager extends EventEmitter {
     }
 
     const initStones = simTree.initialStones;
-    const allowMoves = activeRegion
-      ? buildBidirectionalAllowMoves(simTree.boardSize, activeRegion, 12)
-      : undefined;
+    const allowMoves =
+      activeAllowedPoints && activeAllowedPoints.length > 0
+        ? buildBidirectionalAllowMovesFromCoords(activeAllowedPoints, 12)
+        : activeRegion
+          ? buildBidirectionalAllowMoves(simTree.boardSize, activeRegion, 12)
+          : undefined;
 
     const result = await this.katagoEngine.analyze({
       id: `predict_${this.workspaceMode}_t${activeTree.turn}_${upperCoord}_${Date.now()}`,
@@ -1238,12 +1258,17 @@ export class GameSessionManager extends EventEmitter {
       return this.getSnapshot();
     }
 
-    if (
-      this.boardMode === 'local_trial' &&
-      this.localRegion &&
-      !isCoordInRegion(coord, this.tree.boardSize, this.localRegion)
-    ) {
-      throw new SessionError('ILLEGAL_MOVE', '局部试炼模式下只能在高亮框内落子');
+    if (this.boardMode === 'local_trial') {
+      const upperCoord = coord.toUpperCase();
+      if (this.localTrialAllowedPoints && !this.localTrialAllowedPoints.includes(upperCoord)) {
+        throw new SessionError('ILLEGAL_MOVE', '局部试炼模式下只能在所选空点范围内落子');
+      } else if (
+        !this.localTrialAllowedPoints &&
+        this.localRegion &&
+        !isCoordInRegion(upperCoord, this.tree.boardSize, this.localRegion)
+      ) {
+        throw new SessionError('ILLEGAL_MOVE', '局部试炼模式下只能在高亮框内落子');
+      }
     }
 
     const outcome = this.tree.playMove(coord);
@@ -1434,7 +1459,9 @@ export class GameSessionManager extends EventEmitter {
         nextPlayer: aiColor,
         board: this.tree.getBoardClone(),
         prevBoardHashBeforeOpponent: this.tree.getPrevBoardHashBeforeOpponent(),
-        localRegion: this.boardMode === 'local_trial' ? this.localRegion : null
+        localRegion: this.boardMode === 'local_trial' ? this.localRegion : null,
+        localAllowedPoints:
+          this.boardMode === 'local_trial' ? this.localTrialAllowedPoints : null
       });
     } catch (err) {
       if (myGen !== this.generationId) return;
@@ -1551,6 +1578,7 @@ export class GameSessionManager extends EventEmitter {
     this.boardOverlay = null;
     this.pendingHumanQuestion = null;
     this.localRegion = null;
+    this.localTrialAllowedPoints = null;
     this.localTrialBaseTurn = null;
     this.evaluation = null;
     this.cachedTurnEvals.clear();
@@ -1604,6 +1632,7 @@ export class GameSessionManager extends EventEmitter {
     this.boardOverlay = null;
     this.pendingHumanQuestion = null;
     this.localRegion = null;
+    this.localTrialAllowedPoints = null;
     this.localTrialBaseTurn = null;
     this.evaluation = null;
     this.cachedTurnEvals.clear();
@@ -2139,7 +2168,12 @@ export class GameSessionManager extends EventEmitter {
     this.assertCanUserOperateBoard();
     const playedPlayer = this.tree.nextPlayer;
     const turnBefore = this.tree.turn;
-    const coord = await this.selectBestMoveForCurrentBoard(this.tree, this.komi, this.localRegion);
+    const coord = await this.selectBestMoveForCurrentBoard(
+      this.tree,
+      this.komi,
+      this.localRegion,
+      this.localTrialAllowedPoints
+    );
     const afterSnap =
       coord === 'pass' ? await this.userPass() : await this.userPlayMove(coord);
     const aiReplyCoord =
@@ -2156,7 +2190,8 @@ export class GameSessionManager extends EventEmitter {
   private async selectBestMoveForCurrentBoard(
     tree: GameTree,
     komi: number,
-    localRegion: LocalRegion | null
+    localRegion: LocalRegion | null,
+    localAllowedPoints: string[] | null = null
   ): Promise<MoveCoord> {
     const ctx: AiMoveContext = {
       boardSize: tree.boardSize,
@@ -2166,16 +2201,20 @@ export class GameSessionManager extends EventEmitter {
       nextPlayer: tree.nextPlayer,
       board: tree.getBoardClone(),
       prevBoardHashBeforeOpponent: tree.getPrevBoardHashBeforeOpponent(),
-      localRegion
+      localRegion,
+      localAllowedPoints
     };
 
     if (!this.katagoEngine) {
       return defaultM1AiMoveProvider(ctx);
     }
 
-    const allowMoves = localRegion
-      ? buildBidirectionalAllowMoves(tree.boardSize, localRegion, 12)
-      : undefined;
+    const allowMoves =
+      localAllowedPoints && localAllowedPoints.length > 0
+        ? buildBidirectionalAllowMovesFromCoords(localAllowedPoints, 12)
+        : localRegion
+          ? buildBidirectionalAllowMoves(tree.boardSize, localRegion, 12)
+          : undefined;
     const initialStonesTuple =
       ctx.initialStones.length > 0
         ? ctx.initialStones.map((s) => [s.player, s.coord] as ['B' | 'W', string])
@@ -2476,6 +2515,7 @@ export class GameSessionManager extends EventEmitter {
     const replyMsg: ChatMessage = {
       id: randomUUID(),
       role: 'assistant',
+      source: 'slash_command',
       content: replyText,
       timestamp: now,
       choices: extras?.choices
@@ -2490,15 +2530,22 @@ export class GameSessionManager extends EventEmitter {
 
   appendAssistantMessage(
     content: string,
-    extras?: { choices?: AgentChoice[]; variations?: VariationCard[] }
+    extras?: {
+      choices?: AgentChoice[];
+      variations?: VariationCard[];
+      source?: ChatMessageSource;
+      trace?: AgentTraceStep[];
+    }
   ): ChatMessage {
     const msg: ChatMessage = {
       id: randomUUID(),
       role: 'assistant',
+      source: extras?.source ?? 'agent',
       content,
       timestamp: new Date().toISOString(),
       choices: extras?.choices,
-      variations: extras?.variations
+      variations: extras?.variations,
+      trace: extras?.trace && extras.trace.length > 0 ? extras.trace.map((s) => ({ ...s })) : undefined
     };
 
     if (this.workspaceMode === 'study' && this.studyCtx) {
@@ -2511,40 +2558,6 @@ export class GameSessionManager extends EventEmitter {
     this.hasUnsavedChanges = true;
     this.emitState();
     return msg;
-  }
-
-  enterRegionSelecting(): void {
-    if (this.workspaceMode === 'study' && this.studyCtx) {
-      if (this.studyCtx.controlState === 'AGENT_RUNNING') {
-        throw new SessionError('BOARD_LOCKED', '教练正在思考中，请稍候再框选区域');
-      }
-      this.studyCtx.controlState = 'REGION_SELECTING';
-      this.emitState();
-      return;
-    }
-    if (this.controlState === 'AI_THINKING' || this.controlState === 'GAME_OVER') {
-      throw new SessionError('BOARD_LOCKED', '当前状态不允许进入区域框选');
-    }
-    this.controlState = 'REGION_SELECTING';
-    this.emitState();
-  }
-
-  submitSelectedRegion(region: LocalRegion): void {
-    if (this.workspaceMode === 'study' && this.studyCtx) {
-      if (this.studyCtx.controlState !== 'REGION_SELECTING') {
-        throw new SessionError('BOARD_LOCKED', '当前未处于区域框选状态');
-      }
-      this.localRegion = region;
-      this.studyCtx.controlState = 'FREE_STUDY';
-      this.emitState();
-      return;
-    }
-    if (this.controlState !== 'REGION_SELECTING') {
-      throw new SessionError('BOARD_LOCKED', '当前未处于区域框选状态');
-    }
-    this.localRegion = region;
-    this.controlState = this.gameResult !== null ? 'GAME_OVER' : 'USER_PLAYING';
-    this.emitState();
   }
 
   setAnnotations(annotations: BoardAnnotation[]): void {
@@ -2595,7 +2608,7 @@ export class GameSessionManager extends EventEmitter {
 
   enterAwaitingHumanInput(
     question: PendingHumanQuestion,
-    extras?: { variations?: VariationCard[] }
+    extras?: { variations?: VariationCard[]; trace?: AgentTraceStep[] }
   ): SessionStateSnapshot {
     const cloned: PendingHumanQuestion = {
       ...question,
@@ -2604,9 +2617,11 @@ export class GameSessionManager extends EventEmitter {
     const msg: ChatMessage = {
       id: randomUUID(),
       role: 'assistant',
+      source: 'agent',
       content: cloned.question,
       timestamp: cloned.createdAt,
-      variations: extras?.variations
+      variations: extras?.variations,
+      trace: extras?.trace && extras.trace.length > 0 ? extras.trace.map((s) => ({ ...s })) : undefined
     };
 
     if (this.workspaceMode === 'study' && this.studyCtx) {
@@ -2653,6 +2668,7 @@ export class GameSessionManager extends EventEmitter {
         this.studyCtx.chatMessages.push({
           id: randomUUID(),
           role: 'assistant',
+          source: 'system',
           content: noticeText,
           timestamp: new Date().toISOString()
         });
@@ -2666,6 +2682,7 @@ export class GameSessionManager extends EventEmitter {
         this.chatMessages.push({
           id: randomUUID(),
           role: 'assistant',
+          source: 'system',
           content: noticeText,
           timestamp: new Date().toISOString()
         });
@@ -2673,11 +2690,6 @@ export class GameSessionManager extends EventEmitter {
     }
     this.emitState();
     return this.getSnapshot();
-  }
-
-  setPreviewLocalRegion(region: LocalRegion | null): void {
-    this.localRegion = region ? { ...region } : null;
-    this.emitState();
   }
 
   getMovesHistory() {
@@ -2723,9 +2735,12 @@ export class GameSessionManager extends EventEmitter {
 
   /**
    * Enter local trial sandbox mode with bidirectional allowMoves.
+   * Accepts either an exact `allowedPoints` set (from BoardSelection) or a `LocalRegion` rectangle.
    * Preserves mainline turn in `localTrialBaseTurn` so exiting restores mainline losslessly.
    */
-  enterLocalTrial(region?: LocalRegion): SessionStateSnapshot {
+  enterLocalTrial(
+    input?: LocalRegion | { region?: LocalRegion; allowedPoints?: string[] }
+  ): SessionStateSnapshot {
     if (this.workspaceMode !== 'match') {
       throw new SessionError('BOARD_LOCKED', '局部试炼仅在实战对弈模式下可用');
     }
@@ -2740,16 +2755,49 @@ export class GameSessionManager extends EventEmitter {
       this.localTrialBaseTurn = this.tree.turn;
     }
 
-    const lastNonPass = [...this.tree.moves]
-      .reverse()
-      .find((m) => m.coord !== 'pass');
-    const resolvedRegion =
-      region ??
-      inferLocalRegion(this.tree.boardSize, this.tree.getBoardClone(), {
-        anchorCoord: lastNonPass?.coord
-      });
+    const isOptsObj = input !== undefined && ('allowedPoints' in input || 'region' in input);
+    const rawAllowed = isOptsObj ? input.allowedPoints : undefined;
+    const rawRegion = isOptsObj ? input.region : (input as LocalRegion | undefined);
 
-    this.localRegion = resolvedRegion;
+    if (rawAllowed && rawAllowed.length > 0) {
+      const validPoints: Array<{ coord: string; row: number; col: number }> = [];
+      const seen = new Set<string>();
+      for (const raw of rawAllowed) {
+        const upper = raw.toUpperCase();
+        if (seen.has(upper)) continue;
+        const pt = gtpToPoint(upper, this.tree.boardSize);
+        if (!pt) continue;
+        seen.add(upper);
+        validPoints.push({ coord: upper, row: pt.row, col: pt.col });
+      }
+      if (validPoints.length === 0) {
+        throw new SessionError('ILLEGAL_MOVE', '所选区域内没有有效棋盘坐标');
+      }
+      let minRow = validPoints[0].row;
+      let maxRow = validPoints[0].row;
+      let minCol = validPoints[0].col;
+      let maxCol = validPoints[0].col;
+      for (const p of validPoints) {
+        if (p.row < minRow) minRow = p.row;
+        if (p.row > maxRow) maxRow = p.row;
+        if (p.col < minCol) minCol = p.col;
+        if (p.col > maxCol) maxCol = p.col;
+      }
+      this.localRegion = { minRow, maxRow, minCol, maxCol };
+      this.localTrialAllowedPoints = validPoints.map((p) => p.coord).sort();
+    } else {
+      const lastNonPass = [...this.tree.moves]
+        .reverse()
+        .find((m) => m.coord !== 'pass');
+      const resolvedRegion =
+        rawRegion ??
+        inferLocalRegion(this.tree.boardSize, this.tree.getBoardClone(), {
+          anchorCoord: lastNonPass?.coord
+        });
+      this.localRegion = resolvedRegion;
+      this.localTrialAllowedPoints = regionToCoords(this.tree.boardSize, resolvedRegion);
+    }
+
     this.boardMode = 'local_trial';
     this.isViewingVariation = false;
     this.controlState = 'USER_PLAYING';
@@ -2772,6 +2820,7 @@ export class GameSessionManager extends EventEmitter {
     }
 
     this.localRegion = null;
+    this.localTrialAllowedPoints = null;
     this.localTrialBaseTurn = null;
     this.boardMode = 'normal_play';
     this.gameResult = null;

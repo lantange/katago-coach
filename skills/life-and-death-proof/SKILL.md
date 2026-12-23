@@ -23,12 +23,18 @@ description: 确认或证明局部死活（净活/净死/双活/打劫），编�
      - 静态漏风口（如 D10）是否要临时补子堵死再算？
 
 ### 3. 前置条件预检脚本（零幻觉门控）
-- 如计划做严格局部证明，可先调用 `run_skill_script(skillName: "life-and-death-proof", scriptName: "check_preconditions.mjs", input: { maxEmptyPoints: 12 })` 校验封闭性、空点数预算与安全外墙前提。
+- 计划跑严格求解或 Tsumego Frame 前，可调用 `run_skill_script(skillName: "life-and-death-proof", scriptName: "check_preconditions.mjs", input: { maxEmptyPoints: 12 })` 校验封闭性、空点数预算与安全外墙前提（也可按需用 `tsumego_frame.mjs` 单独预览死活题外框构造）。
 - 若返回 `PRECONDITION_NOT_MET`，直接把具体缺口（如空点超限、存在漏风口）反馈给用户商量，或降级为启发式分析。
 
-### 4. 引擎摸底与收尾抉择
-- 调用 `evaluate_position` / `simulate_line`（后续 Stage 3 升级为沙盒 `katago_analyze` 与 `local_rollout`）查看 ownership 与主变化 PV。
-- 若 KataGo 走到直四/大眼就停了（ownership 极高但未过 Benson），调用 `ask_human` 让用户选择：直接采信概率结果，还是继续局部多走几手劈出两眼 / 走严格求解。
+### 4. 引擎摸底与漏风协商（`katago_analyze` + Tsumego Frame）
+- 调用 `katago_analyze(allowedPoints, targetCoords, patchStones, useTsumegoFrame: true)` 快速摸底查看 `targetGroupOwnership`、主变化 PV 与结构化漏风诊断 `boundaryLeak`：
+  - 若 `boundaryLeak.detected === true`（例如 PV 第 3 手试图从 D10 往外跑），立刻用 `board_overlay(ghostStones: [{ player: ..., coord: "D10" }])` 在左盘标出拟补子，再调用 `ask_human` 询问用户：“要不要在 D10 补一颗子堵死再重跑一遍？”
+  - 若 KataGo 走到直四/大眼就停了（`targetGroupOwnership` 极高但未过 Benson），调用 `ask_human` 让用户拍板收尾方式：
+    1. 直接采信 KataGo 概率结果；
+    2. 调用 `local_rollout` 锁死局部逼双方下到物理成两眼或终局；
+    3. 调用精确求解脚本 `run_skill_script(skillName: "life-and-death-proof", scriptName: "local_exact_solve.mjs")` 出完整严格证明树。
 
-### 5. 诚实兜底
-- 遇到开放空间过大、劫争复杂、或求解脚本返回 `TIMEOUT` 时，明确报告当前瓶颈、依赖的前置假设与概率评估，绝不编造确定性死活证明。
+### 5. 严格证明与诚实兜底
+- 满足封闭边界且空点数 ≤ 12 时，调用 `run_skill_script(skillName: "life-and-death-proof", scriptName: "local_exact_solve.mjs", input: { allowedPoints, targetCoords, patchStones, assumedSafeGroupIds, timeLimitMs: 2500 })`：
+  - 返回 `PROVED_ALIVE` / `PROVED_DEAD` / `PROVED_KO` 时，用 `demonstrate_variation` 推送其 `proofLine` 让用户步进验证，并明确附带前提假设（`assumptions`）；
+  - 返回 `PRECONDITION_NOT_MET` / `TIMEOUT` / `DEPTH_LIMIT_REACHED` 时，坦诚摊开瓶颈，绝不编造确定性死活证明。

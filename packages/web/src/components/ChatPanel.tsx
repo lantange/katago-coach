@@ -3,6 +3,7 @@ import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import {
   filterSlashCommands,
+  type AgentTraceStep,
   type SessionStateSnapshot,
   type SlashCommandSpec,
   type VariationCard
@@ -12,6 +13,7 @@ import type { ToolStatusState } from '../store/useGameStore';
 interface ChatPanelProps {
   state: SessionStateSnapshot;
   toolStatus: ToolStatusState | null;
+  liveAgentTrace: AgentTraceStep[];
   onSendMessage: (text: string) => void;
   onSelectChoice: (choiceId: string) => void;
   onRespondHumanQuestion: (payload: {
@@ -39,9 +41,89 @@ const STUDY_QUICK_PROMPTS = [
   '/next'
 ];
 
+function formatTraceDuration(ms?: number): string {
+  if (ms === undefined) return '';
+  if (ms < 1000) return `${ms}ms`;
+  return `${(ms / 1000).toFixed(1)}s`;
+}
+
+const AgentTraceTimeline: React.FC<{
+  steps: AgentTraceStep[];
+  live?: boolean;
+  defaultOpen?: boolean;
+}> = ({ steps, live = false, defaultOpen = false }) => {
+  const [open, setOpen] = useState(live || defaultOpen);
+
+  useEffect(() => {
+    if (live) setOpen(true);
+  }, [live]);
+
+  if (steps.length === 0) return null;
+
+  const thinkCount = steps.filter((s) => s.kind === 'thinking').length;
+  const toolCount = steps.filter((s) => s.kind === 'tool_call').length;
+  const totalMs = steps.reduce((acc, s) => acc + (s.durationMs ?? 0), 0);
+
+  return (
+    <div className={`agent-trace-box ${live ? 'live' : ''}`}>
+      <button
+        type="button"
+        className="agent-trace-toggle"
+        onClick={() => setOpen((v) => !v)}
+      >
+        <span>
+          {live ? '⏳ Agent 正在执行' : '⚙️ Agent 活动过程'} · {thinkCount} 轮思考 · {toolCount}{' '}
+          次工具{totalMs > 0 ? ` · ${formatTraceDuration(totalMs)}` : ''}
+        </span>
+        <span className="agent-trace-caret">{open ? '▾' : '▸'}</span>
+      </button>
+
+      {open && (
+        <ol className="agent-trace-list">
+          {steps.map((step) => {
+            const icon =
+              step.status === 'running'
+                ? '◌'
+                : step.status === 'error'
+                  ? '✕'
+                  : step.kind === 'thinking'
+                    ? '💭'
+                    : step.kind === 'hitl_pause'
+                      ? '⏸'
+                      : '✓';
+            return (
+              <li
+                key={step.id}
+                className={`agent-trace-step status-${step.status} kind-${step.kind}`}
+              >
+                <span className={`trace-icon ${step.status === 'running' ? 'spin' : ''}`}>
+                  {icon}
+                </span>
+                <div className="trace-body">
+                  <div className="trace-head">
+                    <span className="trace-title">{step.title}</span>
+                    {step.detail && <span className="trace-detail">{step.detail}</span>}
+                    {step.durationMs !== undefined && (
+                      <span className="trace-duration">{formatTraceDuration(step.durationMs)}</span>
+                    )}
+                  </div>
+                  {step.resultSummary && (
+                    <div className="trace-result">→ {step.resultSummary}</div>
+                  )}
+                </div>
+              </li>
+            );
+          })}
+        </ol>
+      )}
+    </div>
+  );
+};
+
 export const ChatPanel: React.FC<ChatPanelProps> = ({
   state,
   toolStatus,
+  liveAgentTrace,
   onSendMessage,
   onSelectChoice,
   onRespondHumanQuestion,
@@ -73,7 +155,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [state.chatMessages.length, toolStatus?.summary]);
+  }, [state.chatMessages.length, toolStatus?.summary, liveAgentTrace.length]);
 
   const applySlashSuggestion = (cmd: SlashCommandSpec, submitIfNoArgs: boolean) => {
     if (cmd.needsArgs) {
@@ -173,9 +255,37 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
         ) : (
           state.chatMessages.map((msg, idx) => {
             const isLatest = idx === state.chatMessages.length - 1;
+            const sourceClass =
+              msg.role === 'user'
+                ? ''
+                : msg.source === 'slash_command'
+                  ? 'source-slash'
+                  : msg.source === 'system'
+                    ? 'source-system'
+                    : 'source-agent';
+            const roleLabel =
+              msg.role === 'user'
+                ? '你'
+                : msg.source === 'slash_command'
+                  ? '⚡ 快捷命令'
+                  : msg.source === 'system'
+                    ? 'ℹ️ 系统提示'
+                    : '🤖 AI 教练 Agent';
+            const sourceTag =
+              msg.role !== 'user' && msg.source === 'slash_command'
+                ? '本地直连 · 未调大模型'
+                : msg.role !== 'user' && msg.source === 'system'
+                  ? '系统反馈'
+                  : null;
             return (
-              <div key={msg.id} className={`chat-bubble ${msg.role}`}>
-                <div className="bubble-role">{msg.role === 'user' ? '你' : '教练'}</div>
+              <div key={msg.id} className={`chat-bubble ${msg.role} ${sourceClass}`}>
+                <div className="bubble-role">
+                  <span>{roleLabel}</span>
+                  {sourceTag && <span className="bubble-source-tag">{sourceTag}</span>}
+                </div>
+                {msg.trace && msg.trace.length > 0 && (
+                  <AgentTraceTimeline steps={msg.trace} defaultOpen={isLatest} />
+                )}
                 {msg.role === 'assistant' ? (
                   <div className="bubble-content markdown-body">
                     <ReactMarkdown remarkPlugins={[remarkGfm]}>{msg.content}</ReactMarkdown>
@@ -308,8 +418,10 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
           </div>
         )}
 
-        {toolStatus && (
-          <div className="tool-status-pill">⚙️ {toolStatus.summary}</div>
+        {isAgentRunning && liveAgentTrace.length > 0 ? (
+          <AgentTraceTimeline steps={liveAgentTrace} live />
+        ) : (
+          toolStatus && <div className="tool-status-pill">⚙️ {toolStatus.summary}</div>
         )}
         <div ref={bottomRef} />
       </div>

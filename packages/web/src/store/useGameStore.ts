@@ -1,5 +1,6 @@
 import { create } from 'zustand';
 import type {
+  AgentTraceStep,
   BoardSelection,
   BoardSize,
   ClientMessage,
@@ -41,6 +42,7 @@ interface GameStore {
   savedGames: SavedGameMeta[];
   toast: ToastMessage | null;
   toolStatus: ToolStatusState | null;
+  liveAgentTrace: AgentTraceStep[];
   activeVariation: ActiveVariationState | null;
   predictionEnabled: boolean;
   predictionVisits: number;
@@ -77,8 +79,7 @@ interface GameStore {
   loadGame: (gameId: string, forceDiscardUnsaved?: boolean) => void;
   sendChat: (text: string) => void;
   selectChoice: (choiceId: string) => void;
-  selectRegion: (region: LocalRegion) => void;
-  enterLocalTrial: (region?: LocalRegion) => void;
+  enterLocalTrial: (options?: { region?: LocalRegion; allowedPoints?: string[] }) => void;
   exitLocalTrial: () => void;
   enterStudy: (options?: { copyFromMatch?: boolean; boardSize?: BoardSize }) => void;
   returnToMatch: () => void;
@@ -130,6 +131,7 @@ export const useGameStore = create<GameStore>((set, get) => ({
   savedGames: [],
   toast: null,
   toolStatus: null,
+  liveAgentTrace: [],
   activeVariation: null,
   predictionEnabled: false,
   predictionVisits: 50,
@@ -286,7 +288,8 @@ export const useGameStore = create<GameStore>((set, get) => ({
                 msg.state.controlState === 'FREE_STUDY' ||
                 msg.state.controlState === 'AWAITING_HUMAN_INPUT'
                   ? null
-                  : get().toolStatus
+                  : get().toolStatus,
+              ...(msg.state.controlState !== 'AGENT_RUNNING' ? { liveAgentTrace: [] } : {})
             });
             break;
           }
@@ -317,6 +320,9 @@ export const useGameStore = create<GameStore>((set, get) => ({
                   ? { toolName: msg.toolName, status: msg.status, summary: msg.summary }
                   : null
             });
+            break;
+          case 'AGENT_TRACE_UPDATE':
+            set({ liveAgentTrace: msg.steps });
             break;
           case 'GAMES_LIST':
             set({ savedGames: msg.games });
@@ -395,8 +401,12 @@ export const useGameStore = create<GameStore>((set, get) => ({
     get().send({ type: 'USER_LOAD_GAME', gameId, forceDiscardUnsaved }),
   sendChat: (text) => get().send({ type: 'USER_CHAT_MESSAGE', text }),
   selectChoice: (choiceId) => get().send({ type: 'USER_SELECT_CHOICE', choiceId }),
-  selectRegion: (region) => get().send({ type: 'USER_SELECT_REGION', region }),
-  enterLocalTrial: (region) => get().send({ type: 'USER_ENTER_LOCAL_TRIAL', region }),
+  enterLocalTrial: (options) =>
+    get().send({
+      type: 'USER_ENTER_LOCAL_TRIAL',
+      region: options?.region,
+      allowedPoints: options?.allowedPoints
+    }),
   exitLocalTrial: () => get().send({ type: 'USER_EXIT_LOCAL_TRIAL' }),
   enterStudy: (options) =>
     get().send({

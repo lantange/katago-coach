@@ -105,9 +105,18 @@ export async function tryHandleSlashCommand(
       return { handled: true, ok: false, command: '/trial', reply };
     }
 
+    const allowedPoints = snap.boardSelection?.allowedPoints ?? [];
+    if (allowedPoints.length === 0) {
+      const reply =
+        '未找到选区：请先点击顶部「选区工具」→「空点范围」拖框或点选允许落子的区域，再输入 `/trial` 开启局部试炼。';
+      session.appendSlashCommandExchange(trimmed, reply);
+      return { handled: true, ok: false, command: '/trial', reply };
+    }
+
     try {
-      session.enterRegionSelecting();
-      const reply = '已进入局部区域框选：请在左侧棋盘拖动框出你想局部厮杀的区域。';
+      const started = session.enterLocalTrial({ allowedPoints });
+      const count = started.localTrialAllowedPoints?.length ?? allowedPoints.length;
+      const reply = `已基于当前选区（共 ${count} 个交叉点）开启局部试炼场！双方落子将严格限制在选区内，随时可点底部「退出试炼」或输入 \`/trial exit\` 无损返回原实战。`;
       session.appendSlashCommandExchange(trimmed, reply);
       return { handled: true, ok: true, command: '/trial', reply };
     } catch (err) {

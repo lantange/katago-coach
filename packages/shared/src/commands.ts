@@ -25,7 +25,7 @@ export const SLASH_COMMANDS: readonly SlashCommandSpec[] = [
   {
     name: '/trial',
     usage: '/trial',
-    description: '在实战中框选局部区域并开启局部试炼场',
+    description: '在实战中基于当前「空点范围」选区开启局部试炼场',
     needsArgs: false
   },
   {

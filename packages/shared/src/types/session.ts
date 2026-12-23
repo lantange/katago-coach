@@ -32,7 +32,6 @@ export const SessionControlStateSchema = z.enum([
   'AI_THINKING',
   'AGENT_RUNNING',
   'AWAITING_HUMAN_INPUT',
-  'REGION_SELECTING',
   'GAME_OVER',
   'FREE_STUDY'
 ]);
@@ -170,7 +169,6 @@ export const UIPermissionsSchema = z.object({
   canUndo: z.boolean(),
   canRedo: z.boolean().optional(),
   canPass: z.boolean(),
-  canSelectRegion: z.boolean(),
   canEditBoard: z.boolean().optional(),
   lockReason: z.string().optional()
 });
@@ -182,8 +180,6 @@ export const AgentChoiceSchema = z.object({
   action: z.enum([
     'continue_chat',
     'release_control',
-    'start_local_trial',
-    'select_region',
     'save_and_new_game',
     'discard_and_new_game',
     'return_to_match',
@@ -211,13 +207,30 @@ export const VariationCardSchema = z.object({
 });
 export type VariationCard = z.infer<typeof VariationCardSchema>;
 
+export const AgentTraceStepSchema = z.object({
+  id: z.string(),
+  kind: z.enum(['thinking', 'tool_call', 'hitl_pause', 'info']),
+  status: z.enum(['running', 'done', 'error']),
+  title: z.string(),
+  detail: z.string().optional(),
+  resultSummary: z.string().optional(),
+  durationMs: z.number().int().nonnegative().optional(),
+  timestamp: z.string()
+});
+export type AgentTraceStep = z.infer<typeof AgentTraceStepSchema>;
+
+export const ChatMessageSourceSchema = z.enum(['agent', 'slash_command', 'system']);
+export type ChatMessageSource = z.infer<typeof ChatMessageSourceSchema>;
+
 export const ChatMessageSchema = z.object({
   id: z.string(),
   role: z.enum(['user', 'assistant', 'system']),
+  source: ChatMessageSourceSchema.optional(),
   content: z.string(),
   timestamp: z.string(),
   variations: z.array(VariationCardSchema).optional(),
-  choices: z.array(AgentChoiceSchema).optional()
+  choices: z.array(AgentChoiceSchema).optional(),
+  trace: z.array(AgentTraceStepSchema).optional()
 });
 export type ChatMessage = z.infer<typeof ChatMessageSchema>;
 
@@ -258,6 +271,7 @@ export interface SessionStateSnapshot {
   boardOverlay: BoardOverlay | null;
   pendingHumanQuestion: PendingHumanQuestion | null;
   localRegion: z.infer<typeof LocalRegionSchema> | null;
+  localTrialAllowedPoints: string[] | null;
   localTrialBaseTurn: number | null;
   evaluation: PositionEvalSummary | null;
   heatmap: HeatmapData | null;

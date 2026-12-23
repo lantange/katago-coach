@@ -221,6 +221,13 @@ export async function createServer(options: CreateServerOptions = {}): Promise<S
     });
   });
 
+  agent.on('traceUpdate', (steps) => {
+    broadcast({
+      type: 'AGENT_TRACE_UPDATE',
+      steps
+    });
+  });
+
   const checkColabEnv = options.colabOps?.checkEnv ?? (() => checkColabEnvironment('katago-gpu'));
   const checkColabHealth = options.colabOps?.checkHealth ?? checkColabTunnelHealth;
   const runColabDeploy = options.colabOps?.deploy ?? (() => deployColabKataGo(workspaceRoot, 'katago-gpu'));
@@ -725,14 +732,6 @@ export async function createServer(options: CreateServerOptions = {}): Promise<S
               case 'cancel':
                 session.exitAgentConversation();
                 break;
-              case 'select_region':
-                session.enterRegionSelecting();
-                break;
-              case 'start_local_trial': {
-                const region = choice.payload?.region as LocalRegion | undefined;
-                session.enterLocalTrial(region);
-                break;
-              }
               case 'save_and_new_game': {
                 await session.saveGame();
                 const boardSize = (choice.payload?.boardSize as BoardSize | undefined) ?? snapshot.boardSize;
@@ -793,34 +792,11 @@ export async function createServer(options: CreateServerOptions = {}): Promise<S
             }
             break;
           }
-          case 'USER_SELECT_REGION':
-            session.submitSelectedRegion(msg.region);
-            session.appendAssistantMessage(
-              '已收到你框选的局部区域！确认在这个范围内和我局部厮杀吗？',
-              {
-                choices: [
-                  {
-                    id: 'start_selected_region_trial',
-                    label: '确认，开始局部厮杀',
-                    action: 'start_local_trial',
-                    payload: { region: msg.region }
-                  },
-                  {
-                    id: 'reselect_region',
-                    label: '重新框选',
-                    action: 'select_region'
-                  },
-                  {
-                    id: 'cancel_region_trial',
-                    label: '取消，回到实战',
-                    action: 'release_control'
-                  }
-                ]
-              }
-            );
-            break;
           case 'USER_ENTER_LOCAL_TRIAL':
-            session.enterLocalTrial(msg.region);
+            session.enterLocalTrial({
+              region: msg.region,
+              allowedPoints: msg.allowedPoints
+            });
             break;
           case 'USER_EXIT_LOCAL_TRIAL':
             session.exitLocalTrial();

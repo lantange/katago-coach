@@ -11,41 +11,21 @@ import {
   PatternRegionTypeSchema,
   StoneColorSchema
 } from '@katago-coach/shared';
-import {
-  computeScoreDeltaForMover,
-  toPositionEvalSummary
-} from '../analyzer/featureExtractor.js';
 import { analyzePvSequence } from '../analyzer/pvAnalyzer.js';
 import { gtpToPoint } from '../game/coords.js';
 import {
   boardToHash,
   cloneBoard,
-  getGroupAndLiberties,
   opponentOf,
   tryApplyMove
 } from '../game/rules.js';
-import { buildPositionAnalysisEntry } from '../game/sessionManager.js';
-import { buildBidirectionalAllowMoves } from '../katago/types.js';
 import { parseSgf } from '../sgf/parser.js';
 import { detectHasBranches } from '../sgf/replay.js';
 import type { SgfNode } from '../sgf/types.js';
 import { createInspectBoardTool } from './inspectBoard.js';
+import { createKataGoAnalyzeTool } from './katagoAnalyze.js';
+import { createLocalRolloutTool } from './localRollout.js';
 import { ToolRegistry } from './registry.js';
-
-function getInitialKataGoFields(session: {
-  getInitialStones: () => Array<{ player: 'B' | 'W'; coord: string }>;
-  getInitialPlayer: () => 'B' | 'W';
-}) {
-  const initStones = session.getInitialStones();
-  const initPlayer = session.getInitialPlayer();
-  return {
-    initialStones:
-      initStones.length > 0
-        ? initStones.map((s) => [s.player, s.coord] as ['B' | 'W', string])
-        : undefined,
-    initialPlayer: initStones.length > 0 || initPlayer === 'W' ? initPlayer : undefined
-  };
-}
 
 function summarizeSgfTreeForRead(root: SgfNode): {
   totalMainlineSteps: number;
@@ -142,213 +122,11 @@ export function createCoachToolRegistry(): ToolRegistry {
   // 1. inspect_board (Stage 1: On-demand deterministic Go AST + Benson + region topology + move tactics)
   registry.register(createInspectBoardTool());
 
-  // 2. evaluate_position (KataGo single-position analysis with cache; upgraded to sandbox katago_analyze in Stage 3)
-  registry.register({
-    name: 'evaluate_position',
-    description:
-      '调用 KataGo（带同盘面缓存）评估当前盘面，返回黑棋视角胜率、目差、Top 3 推荐着法与 PV 战术解码剧本（含逐手提子/打吃/气数/脱先与局部 ASCII 切片）、一选 vs 备选的领地/死活归因差值（moveOwnershipDiffs）、九宫格领地与判死孤棋摘要。',
-    parameters: {
-      type: Type.OBJECT,
-      properties: {
-        maxVisits: { type: Type.INTEGER, description: '搜索访问次数，默认 200' }
-      }
-    },
-    schema: z.object({
-      maxVisits: z.number().int().min(10).max(1000).optional()
-    }),
-    execute: async (args, { session, katagoEngine }) => {
-      const snap = session.getSnapshot();
-      const requestedVisits = args.maxVisits ?? 200;
+  // 2. katago_analyze (Stage 3: Sandboxed single-position & hypothetical-move KataGo with patchStones, allowedPoints, Tsumego Frame & leak diagnostics)
+  registry.register(createKataGoAnalyzeTool());
 
-      let lastMoveLiberties: number | undefined;
-      if (snap.lastMove && snap.lastMove.coord !== 'pass') {
-        const pt = gtpToPoint(snap.lastMove.coord, snap.boardSize);
-        if (pt) {
-          lastMoveLiberties = getGroupAndLiberties(snap.board, pt)?.liberties.length;
-        }
-      }
-
-      const useHumanContext =
-        snap.workspaceMode === 'match' &&
-        snap.opponentProfile !== 'superhuman' &&
-        snap.hasHumanModel;
-      const profileKey = useHumanContext ? snap.opponentProfile : '';
-
-      let entry = session.getCachedPositionAnalysis({
-        minVisits: requestedVisits,
-        profile: profileKey
-      });
-      let fromCache = entry !== null;
-
-      if (!entry) {
-        const moves = session
-          .getMovesHistory()
-          .map((m) => [m.player, m.coord] as ['B' | 'W', string]);
-        const allowMoves =
-          snap.boardMode === 'local_trial' && snap.localRegion
-            ? buildBidirectionalAllowMoves(snap.boardSize, snap.localRegion, 12)
-            : undefined;
-        const initFields = getInitialKataGoFields(session);
-        const res = await katagoEngine.analyze({
-          id: `eval_${snap.gameId}_t${snap.turn}_${Date.now()}`,
-          boardXSize: snap.boardSize,
-          boardYSize: snap.boardSize,
-          rules: 'chinese',
-          komi: snap.komi,
-          ...initFields,
-          moves,
-          maxVisits: requestedVisits,
-          includePolicy: useHumanContext ? true : undefined,
-          includeOwnership: true,
-          includeMovesOwnership: true,
-          overrideSettings: useHumanContext ? { humanSLProfile: snap.opponentProfile } : undefined,
-          allowMoves
-        });
-
-        entry = buildPositionAnalysisEntry({
-          board: snap.board,
-          boardHash: session.getActiveBoardHash(),
-          nextPlayer: snap.nextPlayer,
-          prevBoardHashBeforeOpponent: session.getPrevBoardHashBeforeOpponent(),
-          lastMoveCoord: snap.lastMove?.coord ?? null,
-          maxVisits: requestedVisits,
-          katagoResult: res
-        });
-        session.cachePositionAnalysis(entry, { profile: profileKey });
-        fromCache = false;
-      }
-
-      session.cacheTurnEvaluation(snap.turn, entry.summary);
-
-      const prevTurnEval = snap.turn > 0 ? session.getCachedTurnEvaluation(snap.turn - 1) : null;
-      const lastMoveScoreDelta =
-        prevTurnEval && snap.lastMove
-          ? computeScoreDeltaForMover(
-              snap.lastMove.player,
-              prevTurnEval.blackScoreLead,
-              entry.summary.blackScoreLead
-            )
-          : undefined;
-
-      return {
-        ok: true,
-        data: {
-          level: 'HEURISTIC',
-          fromCache,
-          turn: snap.turn,
-          nextPlayer: snap.nextPlayer,
-          lastMove: snap.lastMove ? { player: snap.lastMove.player, coord: snap.lastMove.coord } : null,
-          lastMoveLiberties,
-          lastMoveScoreDelta,
-          cachedPrevTurnTopMoves: prevTurnEval?.topMoves ?? null,
-          evaluation: entry.summary,
-          ownershipReport: entry.ownershipReport,
-          moveOwnershipDiffs: entry.moveOwnershipDiffs,
-          topPvAnalyses: entry.topPvAnalyses
-        }
-      };
-    }
-  });
-
-  // 3. simulate_line (Hypothetical line rollout via KataGo; merged into sandbox katago_analyze in Stage 3)
-  registry.register({
-    name: 'simulate_line',
-    description:
-      '在后台沙盒推演假设着法序列（例如“如果我下在 D4 会怎样？”），严格校验合法性并调用 KataGo 返回目差对比与反击 PV，不改动前台棋盘。',
-    parameters: {
-      type: Type.OBJECT,
-      properties: {
-        moves: {
-          type: Type.ARRAY,
-          items: { type: Type.STRING },
-          description: '从当前轮次开始的假设着法坐标序列，例如 ["D4"] 或 ["D4", "E5"]'
-        }
-      },
-      required: ['moves']
-    },
-    schema: z.object({
-      moves: z.array(MoveCoordSchema).min(1).max(6)
-    }),
-    execute: async (args, { session, katagoEngine }) => {
-      const snap = session.getSnapshot();
-      let board = cloneBoard(snap.board);
-      let player = snap.nextPlayer;
-      let prevHash2 = session.getPrevBoardHashBeforeOpponent();
-      let prevHash1 = boardToHash(board);
-
-      const simTuples: Array<['B' | 'W', string]> = [];
-      for (const coord of args.moves) {
-        const applied = tryApplyMove(board, player, coord, prevHash2);
-        if (!applied.ok) {
-          return {
-            ok: false,
-            errorCode: 'ILLEGAL_MOVE',
-            errorMessage: `假设着法 ${coord} 不合法：${applied.message}`
-          };
-        }
-        simTuples.push([player, coord]);
-        board = applied.board;
-        prevHash2 = prevHash1;
-        prevHash1 = applied.boardHash;
-        player = opponentOf(player);
-      }
-
-      const baseMoves = session.getMovesHistory().map((m) => [m.player, m.coord] as ['B' | 'W', string]);
-      const initFields = getInitialKataGoFields(session);
-      const baseRes = await katagoEngine.analyze({
-        id: `sim_base_${Date.now()}`,
-        boardXSize: snap.boardSize,
-        boardYSize: snap.boardSize,
-        rules: 'chinese',
-        komi: snap.komi,
-        ...initFields,
-        moves: baseMoves,
-        maxVisits: 120
-      });
-      const afterRes = await katagoEngine.analyze({
-        id: `sim_after_${Date.now()}`,
-        boardXSize: snap.boardSize,
-        boardYSize: snap.boardSize,
-        rules: 'chinese',
-        komi: snap.komi,
-        ...initFields,
-        moves: [...baseMoves, ...simTuples],
-        maxVisits: 160
-      });
-
-      const scoreDeltaForFirstMover = computeScoreDeltaForMover(
-        snap.nextPlayer,
-        baseRes.response.rootInfo.scoreLead,
-        afterRes.response.rootInfo.scoreLead
-      );
-      const afterSummary = toPositionEvalSummary(afterRes);
-      const refutationPv = afterSummary.topMoves[0]?.pv ?? [];
-      const refutationAnalysis =
-        refutationPv.length > 0
-          ? analyzePvSequence(
-              board,
-              player,
-              refutationPv.map((c) => (c.toLowerCase() === 'pass' ? 'pass' : c.toUpperCase())),
-              {
-                prevBoardHashBeforeOpponent: prevHash2,
-                anchorCoord: args.moves[args.moves.length - 1],
-                includeLocalCrops: true
-              }
-            )
-          : null;
-
-      return {
-        ok: true,
-        data: {
-          level: 'HEURISTIC',
-          simulatedMoves: simTuples,
-          scoreDeltaForMover: scoreDeltaForFirstMover,
-          afterEvaluation: afterSummary,
-          refutationAnalysis
-        }
-      };
-    }
-  });
+  // 3. local_rollout (Stage 3: Sandboxed AI-vs-AI local endgame rollout with 5 stopping conditions & Benson cutoff)
+  registry.register(createLocalRolloutTool());
 
   // 4. demonstrate_variation (Dynamic variation / proof tree card — read-only on main board)
   registry.register({
