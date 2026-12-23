@@ -95,7 +95,7 @@ describe('GameSessionManager: state machine, locking, undo boundaries, save/load
     });
   });
 
-  it('strictly locks left board during AGENT_CONVERSATION and prevents half-turn unlock', async () => {
+  it('locks left board while AGENT_RUNNING and unlocks cleanly via exitAgentConversation', async () => {
     const fixedAi: AiMoveProvider = async () => 'E5';
     const session = new GameSessionManager({
       storage,
@@ -104,14 +104,14 @@ describe('GameSessionManager: state machine, locking, undo boundaries, save/load
       aiMoveProvider: fixedAi
     });
 
-    // User asks teacher -> left board immediately locked
-    session.enterAgentConversation('帮我下这一步');
-    expect(session.getSnapshot().controlState).toBe('AGENT_CONVERSATION');
+    // User asks teacher -> left board immediately locked during AGENT_RUNNING
+    session.enterAgentConversation('这步棋怎么下比较好？');
+    expect(session.getSnapshot().controlState).toBe('AGENT_RUNNING');
     expect(session.getPermissions().canPlayMove).toBe(false);
     expect(session.getPermissions().canPass).toBe(false);
     expect(session.getPermissions().canUndo).toBe(false);
 
-    // Hard backend guard rejects board operations while locked
+    // Hard backend guard rejects board operations while Agent is thinking
     await expect(session.userPlayMove('D4')).rejects.toMatchObject({
       code: 'BOARD_LOCKED'
     });
@@ -119,51 +119,42 @@ describe('GameSessionManager: state machine, locking, undo boundaries, save/load
       code: 'BOARD_LOCKED'
     });
 
-    // Teacher plays move on behalf of user (Black D4), now nextPlayer is White (half-turn)
-    session.assistPlayMoveForUser('D4');
-    session.appendAssistantMessage('我帮你下在了 D4', {
-      choices: [
-        { id: 'why', label: '为什么下这里？', action: 'continue_chat' },
-        { id: 'continue', label: '让对手继续', action: 'let_ai_respond' }
-      ]
-    });
-
-    // User ignores options and asks a follow-up question -> stays locked!
-    session.enterAgentConversation('那如果我下在 C3 呢？');
-    expect(session.getSnapshot().controlState).toBe('AGENT_CONVERSATION');
-    expect(session.getPermissions().canPlayMove).toBe(false);
-
-    // Attempting to release control blindly on a half-turn MUST fail!
-    await expect(session.releaseBoardControl()).rejects.toMatchObject({
-      code: 'BOARD_LOCKED'
-    });
-
-    // Releasing control via let_ai_play triggers White E5 and cleanly unlocks USER_PLAYING
-    const released = await session.releaseBoardControl({ onPendingAiTurn: 'let_ai_play' });
+    // Agent finishes replying and auto-unlocks back to USER_PLAYING
+    session.appendAssistantMessage('建议考虑天元 E5。');
+    const released = session.exitAgentConversation();
     expect(released.controlState).toBe('USER_PLAYING');
-    expect(released.turn).toBe(2);
+    expect(released.turn).toBe(0);
     expect(released.nextPlayer).toBe('B');
     expect(released.permissions.canPlayMove).toBe(true);
   });
 
-  it('supports undo_assisted_move when user rejects teacher assisted move', async () => {
+  it('supports incremental studyPatchPosition without rewriting all stones', () => {
     const session = new GameSessionManager({
       storage,
       boardSize: 9,
       userColor: 'B'
     });
 
-    session.enterAgentConversation('帮我下这一步');
-    session.assistPlayMoveForUser('D4');
-    expect(session.getSnapshot().turn).toBe(1);
-
-    const released = await session.releaseBoardControl({
-      onPendingAiTurn: 'undo_assisted_move'
+    session.studySetupPosition({
+      boardSize: 9,
+      initialStones: [
+        { player: 'B', coord: 'D4' },
+        { player: 'W', coord: 'F6' }
+      ],
+      initialPlayer: 'B'
     });
-    expect(released.controlState).toBe('USER_PLAYING');
-    expect(released.turn).toBe(0);
-    expect(released.nextPlayer).toBe('B');
-    expect(released.permissions.canPlayMove).toBe(true);
+
+    const patched = session.studyPatchPosition({
+      addStones: [{ player: 'W', coord: 'D5' }],
+      removeCoords: ['F6'],
+      nextPlayer: 'W'
+    });
+    expect(patched.workspaceMode).toBe('study');
+    expect(patched.initialStones.map((s) => `${s.player}:${s.coord}`).sort()).toEqual([
+      'B:D4',
+      'W:D5'
+    ]);
+    expect(patched.nextPlayer).toBe('W');
   });
 
   it('tracks hasUnsavedChanges and enforces two-step save check on newGame and loadGame', async () => {

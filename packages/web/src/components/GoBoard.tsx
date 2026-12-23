@@ -1,12 +1,13 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import type {
+  BoardSelection,
   BoardSize,
   CellState,
   LocalRegion,
   MovePredictionResult,
   SessionStateSnapshot
 } from '@katago-coach/shared';
-import type { ActiveVariationState } from '../store/useGameStore';
+import type { ActiveVariationState, SelectionToolMode } from '../store/useGameStore';
 
 const GTP_COLS = 'ABCDEFGHJKLMNOPQRST';
 
@@ -56,6 +57,50 @@ function coordToPoint(coord: string, boardSize: BoardSize): { row: number; col: 
   return { row: boardSize - rowNum, col };
 }
 
+function collectConnectedGroupCoords(
+  board: CellState[][],
+  startRow: number,
+  startCol: number,
+  boardSize: BoardSize
+): string[] {
+  const color = board[startRow]?.[startCol];
+  if (!color) return [];
+  const visited = new Set<string>([`${startRow},${startCol}`]);
+  const stack: Array<[number, number]> = [[startRow, startCol]];
+  const coords: string[] = [];
+  const dirs = [
+    [-1, 0],
+    [1, 0],
+    [0, -1],
+    [0, 1]
+  ];
+  while (stack.length > 0) {
+    const [r, c] = stack.pop()!;
+    coords.push(pointToCoord(r, c, boardSize));
+    for (const [dr, dc] of dirs) {
+      const nr = r + dr;
+      const nc = c + dc;
+      if (nr < 0 || nr >= boardSize || nc < 0 || nc >= boardSize) continue;
+      const k = `${nr},${nc}`;
+      if (visited.has(k) || board[nr][nc] !== color) continue;
+      visited.add(k);
+      stack.push([nr, nc]);
+    }
+  }
+  return coords.sort();
+}
+
+function emptySelection(): BoardSelection {
+  return {
+    targetGroupCoords: [],
+    targetGroupIds: [],
+    allowedPoints: [],
+    assumedSafeGroupIds: [],
+    assumedSafeCoords: [],
+    patchStones: []
+  };
+}
+
 interface GoBoardProps {
   state: SessionStateSnapshot;
   isSubmitting: boolean;
@@ -65,10 +110,13 @@ interface GoBoardProps {
   predictionVisits: number;
   prediction: MovePredictionResult | null;
   predictionLoadingCoord: string | null;
+  selectionTool: SelectionToolMode | null;
   onPendingChange: (coord: string | null) => void;
   onConfirmMove: (coord: string) => void;
   onStudyEditStone: (coord: string) => void;
   onSelectRegion: (region: LocalRegion) => void;
+  onUpdateSelection: (selection: BoardSelection | null) => void;
+  onClearOverlay: () => void;
   onStepVariation: (delta: number) => void;
   onCloseVariation: () => void;
   onRequestPrediction: (coord: string) => void;
@@ -85,10 +133,13 @@ export const GoBoard: React.FC<GoBoardProps> = ({
   predictionVisits,
   prediction,
   predictionLoadingCoord,
+  selectionTool,
   onPendingChange,
   onConfirmMove,
   onStudyEditStone,
   onSelectRegion,
+  onUpdateSelection,
+  onClearOverlay,
   onStepVariation,
   onCloseVariation,
   onRequestPrediction,
@@ -111,6 +162,8 @@ export const GoBoard: React.FC<GoBoardProps> = ({
     lastMove,
     koPoint,
     annotations,
+    boardSelection,
+    boardOverlay,
     userColor,
     nextPlayer
   } = state;
@@ -118,11 +171,16 @@ export const GoBoard: React.FC<GoBoardProps> = ({
   const isStudyMode = workspaceMode === 'study';
   const isStudySetup = isStudyMode && studyState?.subMode === 'setup';
   const isViewingVariation = activeVariation !== null;
-  const canEditNow = Boolean(permissions.canEditBoard) && !isSubmitting && !isViewingVariation;
-  const canPlayNow = permissions.canPlayMove && !isSubmitting && !isViewingVariation;
+  const isSelectionActive = selectionTool !== null && !isViewingVariation && !permissions.canSelectRegion;
+  const isPointsDragMode =
+    permissions.canSelectRegion || (isSelectionActive && selectionTool === 'points');
+  const canEditNow =
+    Boolean(permissions.canEditBoard) && !isSubmitting && !isViewingVariation && !isSelectionActive;
+  const canPlayNow =
+    permissions.canPlayMove && !isSubmitting && !isViewingVariation && !isSelectionActive;
   const canPredictNow =
     predictionEnabled && canPlayNow && (!isStudyMode || studyState?.subMode === 'explore');
-  const isBoardInteractive = canPlayNow || canEditNow;
+  const isBoardInteractive = canPlayNow || canEditNow || isSelectionActive;
   const activeStoneColor = isStudyMode ? nextPlayer : userColor;
   const isInLocalTrial = boardMode === 'local_trial' && localRegion !== null;
   const hasVisibleRegionBox = localRegion !== null && !isViewingVariation;
@@ -160,7 +218,7 @@ export const GoBoard: React.FC<GoBoardProps> = ({
   }, [activeVariation, board, boardSize]);
 
   const draftDragRegion: LocalRegion | null =
-    permissions.canSelectRegion && dragStart && dragCurrent
+    isPointsDragMode && dragStart && dragCurrent
       ? {
           minRow: Math.min(dragStart.row, dragCurrent.row),
           maxRow: Math.max(dragStart.row, dragCurrent.row),
@@ -168,6 +226,42 @@ export const GoBoard: React.FC<GoBoardProps> = ({
           maxCol: Math.max(dragStart.col, dragCurrent.col)
         }
       : null;
+
+  const selAllowedSet = useMemo(
+    () => new Set((boardSelection?.allowedPoints ?? []).map((c) => c.toUpperCase())),
+    [boardSelection]
+  );
+  const selTargetSet = useMemo(
+    () => new Set((boardSelection?.targetGroupCoords ?? []).map((c) => c.toUpperCase())),
+    [boardSelection]
+  );
+  const selSafeSet = useMemo(
+    () => new Set((boardSelection?.assumedSafeCoords ?? []).map((c) => c.toUpperCase())),
+    [boardSelection]
+  );
+  const selPatchMap = useMemo(() => {
+    const m = new Map<string, 'B' | 'W'>();
+    for (const s of boardSelection?.patchStones ?? []) {
+      m.set(s.coord.toUpperCase(), s.player);
+    }
+    return m;
+  }, [boardSelection]);
+
+  const ovPointsSet = useMemo(
+    () => new Set((boardOverlay?.highlightedPoints ?? []).map((c) => c.toUpperCase())),
+    [boardOverlay]
+  );
+  const ovGroupSet = useMemo(
+    () => new Set((boardOverlay?.highlightedGroupCoords ?? []).map((c) => c.toUpperCase())),
+    [boardOverlay]
+  );
+  const ovGhostMap = useMemo(() => {
+    const m = new Map<string, 'B' | 'W'>();
+    for (const s of boardOverlay?.ghostStones ?? []) {
+      m.set(s.coord.toUpperCase(), s.player);
+    }
+    return m;
+  }, [boardOverlay]);
 
   const boxToRender = draftDragRegion ?? (hasVisibleRegionBox ? localRegion : null);
 
@@ -295,6 +389,70 @@ export const GoBoard: React.FC<GoBoardProps> = ({
 
     const coord = pointToCoord(row, col, boardSize);
 
+    // Editor Selection Tool interactions (never mutates main game stones)
+    if (isSelectionActive && selectionTool) {
+      if (selectionTool === 'points') {
+        // Handled on mouseUp (supports both click-toggle and box-drag add)
+        return;
+      }
+      const base: BoardSelection = boardSelection
+        ? {
+            targetGroupCoords: [...boardSelection.targetGroupCoords],
+            targetGroupIds: [...boardSelection.targetGroupIds],
+            allowedPoints: [...boardSelection.allowedPoints],
+            assumedSafeGroupIds: [...boardSelection.assumedSafeGroupIds],
+            assumedSafeCoords: [...boardSelection.assumedSafeCoords],
+            patchStones: boardSelection.patchStones.map((s) => ({ ...s }))
+          }
+        : emptySelection();
+
+      if (selectionTool === 'target_group') {
+        const groupCoords = collectConnectedGroupCoords(board, row, col, boardSize);
+        if (groupCoords.length === 0) return;
+        const already = groupCoords.every((c) => selTargetSet.has(c));
+        const nextSet = new Set(base.targetGroupCoords);
+        for (const c of groupCoords) {
+          if (already) nextSet.delete(c);
+          else nextSet.add(c);
+        }
+        base.targetGroupCoords = [...nextSet];
+        base.targetGroupIds = [];
+        onUpdateSelection(base);
+        return;
+      }
+
+      if (selectionTool === 'safe_group') {
+        const groupCoords = collectConnectedGroupCoords(board, row, col, boardSize);
+        if (groupCoords.length === 0) return;
+        const already = groupCoords.every((c) => selSafeSet.has(c));
+        const nextSet = new Set(base.assumedSafeCoords);
+        for (const c of groupCoords) {
+          if (already) nextSet.delete(c);
+          else nextSet.add(c);
+        }
+        base.assumedSafeCoords = [...nextSet];
+        base.assumedSafeGroupIds = [];
+        onUpdateSelection(base);
+        return;
+      }
+
+      if (selectionTool === 'patch_B' || selectionTool === 'patch_W') {
+        if (board[row][col] !== null) {
+          onIllegalClick('临时拟补子只能点在空点上');
+          return;
+        }
+        const color = selectionTool === 'patch_B' ? 'B' : 'W';
+        const existing = base.patchStones.find((s) => s.coord.toUpperCase() === coord);
+        base.patchStones = base.patchStones.filter((s) => s.coord.toUpperCase() !== coord);
+        if (!existing || existing.player !== color) {
+          base.patchStones.push({ player: color, coord });
+        }
+        onUpdateSelection(base);
+        return;
+      }
+      return;
+    }
+
     // Study setup mode: single-click immediate place/erase
     if (isStudySetup) {
       if (!permissions.canEditBoard) {
@@ -334,22 +492,53 @@ export const GoBoard: React.FC<GoBoardProps> = ({
   };
 
   const handleCellMouseDown = (row: number, col: number) => {
-    if (!permissions.canSelectRegion) return;
+    if (!isPointsDragMode) return;
     setDragStart({ row, col });
     setDragCurrent({ row, col });
   };
 
   const handleCellMouseUp = (row: number, col: number) => {
-    if (!permissions.canSelectRegion || !dragStart) return;
+    if (!isPointsDragMode || !dragStart) return;
     const region: LocalRegion = {
       minRow: Math.min(dragStart.row, row),
       maxRow: Math.max(dragStart.row, row),
       minCol: Math.min(dragStart.col, col),
       maxCol: Math.max(dragStart.col, col)
     };
+    const isSingleClick = dragStart.row === row && dragStart.col === col;
     setDragStart(null);
     setDragCurrent(null);
-    onSelectRegion(region);
+
+    if (permissions.canSelectRegion) {
+      onSelectRegion(region);
+      return;
+    }
+
+    // Editor selection `points` tool: single click toggles point; drag rectangle adds all points inside
+    const base: BoardSelection = boardSelection
+      ? {
+          targetGroupCoords: [...boardSelection.targetGroupCoords],
+          targetGroupIds: [...boardSelection.targetGroupIds],
+          allowedPoints: [...boardSelection.allowedPoints],
+          assumedSafeGroupIds: [...boardSelection.assumedSafeGroupIds],
+          assumedSafeCoords: [...boardSelection.assumedSafeCoords],
+          patchStones: boardSelection.patchStones.map((s) => ({ ...s }))
+        }
+      : emptySelection();
+    const nextSet = new Set(base.allowedPoints);
+    if (isSingleClick) {
+      const c = pointToCoord(row, col, boardSize);
+      if (nextSet.has(c)) nextSet.delete(c);
+      else nextSet.add(c);
+    } else {
+      for (let r = region.minRow; r <= region.maxRow; r++) {
+        for (let c = region.minCol; c <= region.maxCol; c++) {
+          nextSet.add(pointToCoord(r, c, boardSize));
+        }
+      }
+    }
+    base.allowedPoints = [...nextSet];
+    onUpdateSelection(base);
   };
 
   return (
@@ -396,6 +585,17 @@ export const GoBoard: React.FC<GoBoardProps> = ({
             🔒 {permissions.lockReason ?? '棋盘已锁定'}
           </div>
         )
+      )}
+
+      {!isViewingVariation && boardOverlay && (
+        <div className="overlay-banner" role="status">
+          <span>
+            ✨ {boardOverlay.caption || '教练已在左盘标记参考叠加层（不改动你的棋谱）'}
+          </span>
+          <button className="btn btn-xs" onClick={onClearOverlay}>
+            清除叠加层
+          </button>
+        </div>
       )}
 
       {showHeatmap && heatmap && (
@@ -562,21 +762,54 @@ export const GoBoard: React.FC<GoBoardProps> = ({
                 onMouseUp={() => handleCellMouseUp(r, c)}
                 onMouseEnter={() => {
                   setHoverCoord(coord);
-                  if (permissions.canSelectRegion && dragStart) {
+                  if (isPointsDragMode && dragStart) {
                     setDragCurrent({ row: r, col: c });
                   }
                 }}
                 onMouseLeave={() => setHoverCoord(null)}
                 style={{
-                  cursor: permissions.canSelectRegion
+                  cursor: isPointsDragMode
                     ? 'crosshair'
-                    : canEditNow
+                    : isSelectionActive
                       ? 'pointer'
-                      : canPlayNow && inRegion && stone === null && !isKo
+                      : canEditNow
                         ? 'pointer'
-                        : 'default'
+                        : canPlayNow && inRegion && stone === null && !isKo
+                          ? 'pointer'
+                          : 'default'
                 }}
               >
+                {/* Editor selection allowedPoints highlight */}
+                {!isViewingVariation && selAllowedSet.has(coord) && (
+                  <rect
+                    x={cx - cell * 0.44}
+                    y={cy - cell * 0.44}
+                    width={cell * 0.88}
+                    height={cell * 0.88}
+                    rx={4}
+                    fill="rgba(37, 99, 235, 0.2)"
+                    stroke="#2563eb"
+                    strokeWidth={1.2}
+                    strokeDasharray="3 2"
+                    pointerEvents="none"
+                  />
+                )}
+
+                {/* Agent board_overlay highlightedPoints */}
+                {!isViewingVariation && ovPointsSet.has(coord) && (
+                  <rect
+                    x={cx - cell * 0.42}
+                    y={cy - cell * 0.42}
+                    width={cell * 0.84}
+                    height={cell * 0.84}
+                    rx={4}
+                    fill="rgba(124, 58, 237, 0.22)"
+                    stroke="#7c3aed"
+                    strokeWidth={1.4}
+                    pointerEvents="none"
+                  />
+                )}
+
                 {/* Ownership territory heatmap overlay (underneath stones) */}
                 {showHeatmap && Math.abs(ownVal) >= 0.15 && (
                   <rect
@@ -689,6 +922,98 @@ export const GoBoard: React.FC<GoBoardProps> = ({
                     strokeWidth={1}
                     opacity={deadInfo ? 0.65 : 1}
                   />
+                )}
+
+                {/* Editor selection target group halo (amber) */}
+                {!isViewingVariation && selTargetSet.has(coord) && stone !== null && (
+                  <circle
+                    cx={cx}
+                    cy={cy}
+                    r={stoneRadius + 2.5}
+                    fill="none"
+                    stroke="#f59e0b"
+                    strokeWidth={2.6}
+                    pointerEvents="none"
+                  />
+                )}
+
+                {/* Editor selection assumed-safe wall halo (emerald) */}
+                {!isViewingVariation && selSafeSet.has(coord) && stone !== null && (
+                  <circle
+                    cx={cx}
+                    cy={cy}
+                    r={stoneRadius + 2.5}
+                    fill="none"
+                    stroke="#10b981"
+                    strokeWidth={2.6}
+                    strokeDasharray="4 2"
+                    pointerEvents="none"
+                  />
+                )}
+
+                {/* Agent overlay highlightedGroupCoords halo (violet) */}
+                {!isViewingVariation && ovGroupSet.has(coord) && stone !== null && (
+                  <circle
+                    cx={cx}
+                    cy={cy}
+                    r={stoneRadius + 3}
+                    fill="none"
+                    stroke="#7c3aed"
+                    strokeWidth={2.4}
+                    pointerEvents="none"
+                  />
+                )}
+
+                {/* User temporary patchStone (dashed semi-transparent stone) */}
+                {!isViewingVariation && stone === null && selPatchMap.has(coord) && (
+                  <g pointerEvents="none">
+                    <circle
+                      cx={cx}
+                      cy={cy}
+                      r={stoneRadius * 0.92}
+                      fill={selPatchMap.get(coord) === 'B' ? '#111827' : '#ffffff'}
+                      stroke="#2563eb"
+                      strokeWidth={2}
+                      strokeDasharray="4 2"
+                      opacity={0.78}
+                    />
+                    <text
+                      x={cx}
+                      y={cy + 4}
+                      textAnchor="middle"
+                      fontSize={Math.max(10, cell * 0.34)}
+                      fontWeight={700}
+                      fill={selPatchMap.get(coord) === 'B' ? '#93c5fd' : '#1d4ed8'}
+                    >
+                      +
+                    </text>
+                  </g>
+                )}
+
+                {/* Agent board_overlay ghostStone proposal (dashed semi-transparent stone) */}
+                {!isViewingVariation && stone === null && ovGhostMap.has(coord) && (
+                  <g pointerEvents="none">
+                    <circle
+                      cx={cx}
+                      cy={cy}
+                      r={stoneRadius * 0.92}
+                      fill={ovGhostMap.get(coord) === 'B' ? '#111827' : '#ffffff'}
+                      stroke="#7c3aed"
+                      strokeWidth={2.2}
+                      strokeDasharray="4 2"
+                      opacity={0.8}
+                    />
+                    <text
+                      x={cx}
+                      y={cy + 4}
+                      textAnchor="middle"
+                      fontSize={Math.max(9, cell * 0.3)}
+                      fontWeight={700}
+                      fill={ovGhostMap.get(coord) === 'B' ? '#ddd6fe' : '#6d28d9'}
+                    >
+                      拟
+                    </text>
+                  </g>
                 )}
 
                 {/* Dead stone overlay from ownership heatmap */}

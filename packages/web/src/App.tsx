@@ -52,7 +52,9 @@ export const App: React.FC = () => {
     predictionVisits,
     prediction,
     predictionLoadingCoord,
+    selectionTool,
     connect,
+    setSelectionTool,
     setPendingCoord,
     setPredictionEnabled,
     setPredictionVisits,
@@ -91,7 +93,10 @@ export const App: React.FC = () => {
     importSgf,
     exportSgf,
     sgfStep,
-    sgfSelectBranch
+    sgfSelectBranch,
+    updateSelection,
+    clearOverlay,
+    respondHumanQuestion
   } = useGameStore();
 
   const [modal, setModal] = useState<ModalFlow>(null);
@@ -307,7 +312,11 @@ export const App: React.FC = () => {
                 role="tab"
                 aria-selected={!isStudyMode}
                 className={`mode-tab ${!isStudyMode ? 'active' : ''}`}
-                disabled={!isStudyMode || state.controlState === 'AI_THINKING'}
+                disabled={
+                  !isStudyMode ||
+                  state.controlState === 'AI_THINKING' ||
+                  state.controlState === 'AGENT_RUNNING'
+                }
                 onClick={returnToMatch}
               >
                 实战对弈
@@ -317,7 +326,11 @@ export const App: React.FC = () => {
                 role="tab"
                 aria-selected={isStudyMode}
                 className={`mode-tab ${isStudyMode ? 'active' : ''}`}
-                disabled={isStudyMode || state.controlState === 'AI_THINKING'}
+                disabled={
+                  isStudyMode ||
+                  state.controlState === 'AI_THINKING' ||
+                  state.controlState === 'AGENT_RUNNING'
+                }
                 onClick={() => enterStudy({ copyFromMatch: false })}
               >
                 摆棋白板
@@ -347,7 +360,10 @@ export const App: React.FC = () => {
                   <select
                     className="opponent-select"
                     value={state.opponentProfile}
-                    disabled={state.controlState === 'AI_THINKING'}
+                    disabled={
+                    state.controlState === 'AI_THINKING' ||
+                    state.controlState === 'AGENT_RUNNING'
+                  }
                     onChange={(e) =>
                       handleChangeOpponentProfile(e.target.value as OpponentProfile)
                     }
@@ -425,6 +441,23 @@ export const App: React.FC = () => {
             </button>
 
             <button
+              className={`btn ${selectionTool ? 'btn-active' : ''}`}
+              onClick={() => setSelectionTool(selectionTool ? null : 'points')}
+              title="在左盘选中目标棋块、允许落子空点、安全外墙或拟补子，随提问自动发给教练"
+            >
+              {selectionTool
+                ? '退出选区'
+                : state.boardSelection
+                  ? `选区工具 (${
+                      state.boardSelection.allowedPoints.length +
+                      state.boardSelection.targetGroupIds.length +
+                      state.boardSelection.assumedSafeGroupIds.length +
+                      state.boardSelection.patchStones.length
+                    })`
+                  : '选区工具'}
+            </button>
+
+            <button
               className={`btn ${heatmapEnabled ? 'btn-active' : ''}`}
               onClick={handleClickToggleHeatmap}
               title="开启/关闭 KataGo 领地与死子热力图"
@@ -499,7 +532,10 @@ export const App: React.FC = () => {
               <>
                 <button
                   className="btn"
-                  disabled={state.controlState === 'AI_THINKING'}
+                  disabled={
+                    state.controlState === 'AI_THINKING' ||
+                    state.controlState === 'AGENT_RUNNING'
+                  }
                   onClick={() => enterStudy({ copyFromMatch: true })}
                   title="把当前实战局面拷贝到临时白板自由拆解，原实战后台挂起不受影响"
                 >
@@ -552,6 +588,68 @@ export const App: React.FC = () => {
           </div>
         )}
 
+        {selectionTool && (
+          <div className="selection-toolbar" role="toolbar" aria-label="编辑器选区工具">
+            <span className="selection-toolbar-title">🎯 选区：</span>
+            <button
+              className={`btn btn-xs ${selectionTool === 'points' ? 'btn-active' : ''}`}
+              onClick={() => setSelectionTool('points')}
+              title="拖动框选或单击逐点增减允许落子空点"
+            >
+              空点范围 ({state.boardSelection?.allowedPoints.length ?? 0})
+            </button>
+            <button
+              className={`btn btn-xs ${selectionTool === 'target_group' ? 'btn-active' : ''}`}
+              onClick={() => setSelectionTool('target_group')}
+              title="点击任意棋子选中整块目标棋"
+            >
+              目标棋块 ({state.boardSelection?.targetGroupIds.length ?? 0})
+            </button>
+            <button
+              className={`btn btn-xs ${selectionTool === 'safe_group' ? 'btn-active' : ''}`}
+              onClick={() => setSelectionTool('safe_group')}
+              title="点击外围棋子标记为确认安全外墙"
+            >
+              安全外墙 ({state.boardSelection?.assumedSafeGroupIds.length ?? 0})
+            </button>
+            <button
+              className={`btn btn-xs ${selectionTool === 'patch_B' ? 'btn-active' : ''}`}
+              onClick={() => setSelectionTool('patch_B')}
+              title="在空点添加/取消临时拟补黑子（不改主棋谱）"
+            >
+              拟补黑
+            </button>
+            <button
+              className={`btn btn-xs ${selectionTool === 'patch_W' ? 'btn-active' : ''}`}
+              onClick={() => setSelectionTool('patch_W')}
+              title="在空点添加/取消临时拟补白子（不改主棋谱）"
+            >
+              拟补白
+            </button>
+            <button
+              className="btn btn-xs"
+              disabled={!state.boardSelection}
+              onClick={() => updateSelection(null)}
+            >
+              清空
+            </button>
+            {state.pendingHumanQuestion?.expectBoardInput === 'selection' && (
+              <button
+                className="btn btn-primary btn-xs"
+                onClick={() => {
+                  respondHumanQuestion({
+                    questionId: state.pendingHumanQuestion!.questionId,
+                    includeBoardSelection: true
+                  });
+                  setSelectionTool(null);
+                }}
+              >
+                提交选区给教练
+              </button>
+            )}
+          </div>
+        )}
+
         <div className="board-stage">
           <GoBoard
             state={state}
@@ -562,10 +660,13 @@ export const App: React.FC = () => {
             predictionVisits={predictionVisits}
             prediction={prediction}
             predictionLoadingCoord={predictionLoadingCoord}
+            selectionTool={selectionTool}
             onPendingChange={setPendingCoord}
             onConfirmMove={playMove}
             onStudyEditStone={(coord) => studyEditStone(coord)}
             onSelectRegion={selectRegion}
+            onUpdateSelection={updateSelection}
+            onClearOverlay={clearOverlay}
             onStepVariation={stepVariation}
             onCloseVariation={closeVariation}
             onRequestPrediction={requestPrediction}
@@ -828,6 +929,8 @@ export const App: React.FC = () => {
         toolStatus={toolStatus}
         onSendMessage={sendChat}
         onSelectChoice={selectChoice}
+        onRespondHumanQuestion={respondHumanQuestion}
+        onOpenSelectionTool={() => setSelectionTool('points')}
         onOpenVariation={openVariation}
       />
 

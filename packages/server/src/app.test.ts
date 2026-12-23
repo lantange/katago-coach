@@ -89,39 +89,62 @@ describe('Server WebSocket integration', () => {
     );
     expect(afterPlay.type).toBe('STATE_SYNC');
 
-    // 3. Send chat message -> board locks in AGENT_CONVERSATION
+    // 3. Send chat message -> auto-unlocks back to USER_PLAYING after Agent finishes replying
     client.ws.send(JSON.stringify({ type: 'USER_CHAT_MESSAGE', text: '这步棋怎么样？' }));
-    const lockedSync = await client.nextMessage(
+    const afterChat = await client.nextMessage(
       (m) =>
         m.type === 'STATE_SYNC' &&
-        m.state.controlState === 'AGENT_CONVERSATION' &&
+        m.state.controlState === 'USER_PLAYING' &&
         m.state.chatMessages.length === 2
     );
-    if (lockedSync.type === 'STATE_SYNC') {
-      expect(lockedSync.state.permissions.canPlayMove).toBe(false);
+    if (afterChat.type === 'STATE_SYNC') {
+      expect(afterChat.state.permissions.canPlayMove).toBe(true);
     }
 
-    // 4. Attempting to play a move while locked MUST return BOARD_LOCKED error
-    client.ws.send(JSON.stringify({ type: 'USER_PLAY_MOVE', coord: 'C3' }));
-    const lockErr = await client.nextMessage((m) => m.type === 'ERROR');
-    expect(lockErr).toMatchObject({ type: 'ERROR', code: 'BOARD_LOCKED' });
-
-    // 5. Clicking release_to_board choice unlocks board back to USER_PLAYING
-    client.ws.send(JSON.stringify({ type: 'USER_SELECT_CHOICE', choiceId: 'release_to_board' }));
-    const unlocked = await client.nextMessage(
-      (m) => m.type === 'STATE_SYNC' && m.state.controlState === 'USER_PLAYING'
+    // 4. Slash command /next directly advances match via KataGo without locking or calling LLM
+    client.ws.send(JSON.stringify({ type: 'USER_CHAT_MESSAGE', text: '/next' }));
+    const afterNext = await client.nextMessage(
+      (m) =>
+        m.type === 'STATE_SYNC' &&
+        m.state.turn === 4 &&
+        m.state.controlState === 'USER_PLAYING' &&
+        m.state.chatMessages.length === 4
     );
-    if (unlocked.type === 'STATE_SYNC') {
-      expect(unlocked.state.permissions.canPlayMove).toBe(true);
-    }
+    expect(afterNext.type).toBe('STATE_SYNC');
 
-    // 6. Save game -> SAVE_SUCCESS
+    // 4b. Editor BoardSelection syncs and normalizes group IDs over WS
+    client.ws.send(
+      JSON.stringify({
+        type: 'USER_UPDATE_SELECTION',
+        selection: {
+          targetGroupCoords: ['D4'],
+          targetGroupIds: [],
+          allowedPoints: ['C4', 'D4', 'E4'],
+          assumedSafeGroupIds: [],
+          assumedSafeCoords: [],
+          patchStones: []
+        }
+      })
+    );
+    const afterSel = await client.nextMessage(
+      (m) => m.type === 'STATE_SYNC' && m.state.boardSelection !== null
+    );
+    if (afterSel.type === 'STATE_SYNC') {
+      expect(afterSel.state.boardSelection?.allowedPoints).toEqual(['C4', 'D4', 'E4']);
+      expect(afterSel.state.boardSelection?.targetGroupIds.length).toBeGreaterThanOrEqual(1);
+    }
+    client.ws.send(JSON.stringify({ type: 'USER_UPDATE_SELECTION', selection: null }));
+    await client.nextMessage(
+      (m) => m.type === 'STATE_SYNC' && m.state.boardSelection === null
+    );
+
+    // 5. Save game -> SAVE_SUCCESS
     client.ws.send(JSON.stringify({ type: 'USER_SAVE_GAME' }));
     const saveMsg = await client.nextMessage((m) => m.type === 'SAVE_SUCCESS');
     expect(saveMsg.type).toBe('SAVE_SUCCESS');
     const savedGameId = saveMsg.type === 'SAVE_SUCCESS' ? saveMsg.gameId : '';
 
-    // 7. New game succeeds directly because hasUnsavedChanges is now false
+    // 6. New game succeeds directly because hasUnsavedChanges is now false
     client.ws.send(JSON.stringify({ type: 'USER_NEW_GAME', boardSize: 13, userColor: 'B' }));
     const newGameSync = await client.nextMessage(
       (m) => m.type === 'STATE_SYNC' && m.state.boardSize === 13 && m.state.turn === 0
@@ -130,7 +153,7 @@ describe('Server WebSocket integration', () => {
       expect(newGameSync.state.chatMessages).toHaveLength(0);
     }
 
-    // 8. List & load saved game restores board + chat
+    // 7. List & load saved game restores board + chat
     client.ws.send(JSON.stringify({ type: 'USER_LIST_GAMES' }));
     const listMsg = await client.nextMessage((m) => m.type === 'GAMES_LIST');
     expect(listMsg.type).toBe('GAMES_LIST');
@@ -143,8 +166,8 @@ describe('Server WebSocket integration', () => {
       (m) => m.type === 'STATE_SYNC' && m.state.gameId === savedGameId
     );
     if (loadedSync.type === 'STATE_SYNC') {
-      expect(loadedSync.state.turn).toBe(2);
-      expect(loadedSync.state.chatMessages).toHaveLength(2);
+      expect(loadedSync.state.turn).toBe(4);
+      expect(loadedSync.state.chatMessages).toHaveLength(4);
     }
 
     client.ws.close();
@@ -215,6 +238,7 @@ describe('Server WebSocket integration', () => {
   it('checks Colab preflight before deploying and switches backend on success', async () => {
     let checkReady = false;
     let deployCalls = 0;
+    let stopCalls = 0;
 
     const customBundle = await createServer({
       gamesDir: tempDir,
@@ -226,7 +250,7 @@ describe('Server WebSocket integration', () => {
                 cliInstalled: true,
                 cliPath: '/usr/bin/colab',
                 authorized: true,
-                sessionActive: false,
+                sessionActive: deployCalls > stopCalls,
                 ready: true,
                 message: '环境已满足'
               }
@@ -239,7 +263,7 @@ describe('Server WebSocket integration', () => {
                 message: 'colab CLI 尚未授权'
               },
         checkHealth: async (url) => ({
-          healthy: url.includes('test-tunnel'),
+          healthy: url.includes('test-tunnel') && deployCalls > stopCalls,
           model: 'kata1-b18c384nbt.bin.gz',
           hasHumanModel: true
         }),
@@ -251,8 +275,12 @@ describe('Server WebSocket integration', () => {
           };
         },
         getSessionUrl: async () =>
-          deployCalls > 0 ? 'https://colab.research.google.com/notebooks/empty.ipynb#test' : null,
-        keepalive: async () => true
+          deployCalls > stopCalls ? 'https://colab.research.google.com/notebooks/empty.ipynb#test' : null,
+        keepalive: async () => true,
+        stop: async () => {
+          stopCalls += 1;
+          return { stopped: true, output: 'Stopped session katago-gpu' };
+        }
       }
     });
 
@@ -287,6 +315,23 @@ describe('Server WebSocket integration', () => {
           colabUrl: 'https://colab.research.google.com/notebooks/empty.ipynb#test',
           healthy: true,
           keepaliveActive: true
+        }
+      });
+
+      // 4. Stop Colab session releases VM, disables keepalive, clears remoteUrl, and falls back safely
+      const stopRes = await customBundle.app.inject({ method: 'POST', url: '/api/katago/colab/stop' });
+      expect(stopRes.statusCode).toBe(200);
+      expect(stopCalls).toBe(1);
+      expect(stopRes.json()).toMatchObject({ ok: true, mode: 'mock' });
+
+      const statusAfterStop = await customBundle.app.inject({ method: 'GET', url: '/api/katago/backend' });
+      expect(statusAfterStop.statusCode).toBe(200);
+      expect(statusAfterStop.json()).toMatchObject({
+        mode: 'mock',
+        colab: {
+          remoteUrl: '',
+          healthy: false,
+          keepaliveActive: false
         }
       });
     } finally {

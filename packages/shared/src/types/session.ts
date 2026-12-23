@@ -30,7 +30,8 @@ export type WorkspaceMode = z.infer<typeof WorkspaceModeSchema>;
 export const SessionControlStateSchema = z.enum([
   'USER_PLAYING',
   'AI_THINKING',
-  'AGENT_CONVERSATION',
+  'AGENT_RUNNING',
+  'AWAITING_HUMAN_INPUT',
   'REGION_SELECTING',
   'GAME_OVER',
   'FREE_STUDY'
@@ -127,6 +128,43 @@ export const MovePredictionResultSchema = z.object({
 });
 export type MovePredictionResult = z.infer<typeof MovePredictionResultSchema>;
 
+export const BoardSelectionSchema = z.object({
+  targetGroupCoords: z.array(CoordStringSchema).default([]),
+  targetGroupIds: z.array(z.string()).default([]),
+  allowedPoints: z.array(CoordStringSchema).default([]),
+  assumedSafeGroupIds: z.array(z.string()).default([]),
+  assumedSafeCoords: z.array(CoordStringSchema).default([]),
+  patchStones: z.array(InitialStoneSchema).default([])
+});
+export type BoardSelection = z.infer<typeof BoardSelectionSchema>;
+
+export const BoardOverlaySchema = z.object({
+  annotations: z.array(BoardAnnotationSchema).default([]),
+  highlightedPoints: z.array(CoordStringSchema).default([]),
+  highlightedGroupCoords: z.array(CoordStringSchema).default([]),
+  ghostStones: z.array(InitialStoneSchema).default([]),
+  caption: z.string().max(160).optional()
+});
+export type BoardOverlay = z.infer<typeof BoardOverlaySchema>;
+
+export const HumanQuestionOptionSchema = z.object({
+  id: z.string().min(1),
+  label: z.string().min(1),
+  description: z.string().optional()
+});
+export type HumanQuestionOption = z.infer<typeof HumanQuestionOptionSchema>;
+
+export const PendingHumanQuestionSchema = z.object({
+  questionId: z.string().min(1),
+  question: z.string().min(1),
+  options: z.array(HumanQuestionOptionSchema).default([]),
+  multiSelect: z.boolean().default(false),
+  expectBoardInput: z.enum(['none', 'selection']).default('none'),
+  boardHash: z.string(),
+  createdAt: z.string()
+});
+export type PendingHumanQuestion = z.infer<typeof PendingHumanQuestionSchema>;
+
 export const UIPermissionsSchema = z.object({
   canPlayMove: z.boolean(),
   canUndo: z.boolean(),
@@ -144,8 +182,6 @@ export const AgentChoiceSchema = z.object({
   action: z.enum([
     'continue_chat',
     'release_control',
-    'let_ai_respond',
-    'undo_assisted_move',
     'start_local_trial',
     'select_region',
     'save_and_new_game',
@@ -218,6 +254,9 @@ export interface SessionStateSnapshot {
   hasUnsavedChanges: boolean;
   gameResult: GameResult | null;
   annotations: z.infer<typeof BoardAnnotationSchema>[];
+  boardSelection: BoardSelection | null;
+  boardOverlay: BoardOverlay | null;
+  pendingHumanQuestion: PendingHumanQuestion | null;
   localRegion: z.infer<typeof LocalRegionSchema> | null;
   localTrialBaseTurn: number | null;
   evaluation: PositionEvalSummary | null;

@@ -4,6 +4,8 @@ import {
   getOpponentProfileLabel,
   type AgentChoice,
   type BoardAnnotation,
+  type BoardOverlay,
+  type BoardSelection,
   BoardMode,
   BoardSize,
   CellState,
@@ -18,6 +20,7 @@ import {
   OpponentProfile,
   type PatternRecord,
   type PatternSummary,
+  type PendingHumanQuestion,
   PositionEvalSummary,
   PredictedMove,
   SavedGameFile,
@@ -43,6 +46,7 @@ import {
   validateInitialBoard
 } from './rules.js';
 import { gtpToPoint } from './coords.js';
+import { buildBoardModel } from '../analyzer/boardModel.js';
 import type { GameStorage } from '../storage/gameStorage.js';
 import {
   buildBidirectionalAllowMoves,
@@ -161,17 +165,16 @@ export interface StartMatchFromStudyOptions {
   forceDiscardUnsaved?: boolean;
 }
 
-export interface ReleaseControlOptions {
-  onPendingAiTurn?: 'let_ai_play' | 'undo_assisted_move';
-}
-
 interface EphemeralStudyContext {
   tree: GameTree;
   komi: number;
   subMode: StudySubMode;
   brush: StudyBrush;
-  controlState: 'FREE_STUDY' | 'AGENT_CONVERSATION' | 'REGION_SELECTING';
+  controlState: 'FREE_STUDY' | 'AGENT_RUNNING' | 'AWAITING_HUMAN_INPUT' | 'REGION_SELECTING';
   annotations: BoardAnnotation[];
+  boardSelection: BoardSelection | null;
+  boardOverlay: BoardOverlay | null;
+  pendingHumanQuestion: PendingHumanQuestion | null;
   evaluation: PositionEvalSummary | null;
   cachedTurnEvals: Map<number, PositionEvalSummary>;
   chatMessages: ChatMessage[];
@@ -193,13 +196,6 @@ export interface PositionAnalysisCacheEntry {
   ownershipReport: OwnershipReport | null;
   moveOwnershipDiffs: MoveOwnershipDiff[];
   topPvAnalyses: Array<{ move: string; analysis: PvAnalysisResult }>;
-}
-
-export interface AssistedMoveCacheContext {
-  turnBefore: number;
-  playedCoord: string;
-  wasTopMove: boolean;
-  beforeAnalysis: PositionAnalysisCacheEntry;
 }
 
 export function buildPositionAnalysisEntry(options: {
@@ -345,9 +341,8 @@ export class GameSessionManager extends EventEmitter {
   private heatmapLoading = false;
   private heatmapCache = new Map<string, CachedHeatmapEntry>();
 
-  // M2.1.5: Position-level KataGo evaluation cache (boardHash-keyed) + assisted move snapshot
+  // M2.1.5: Position-level KataGo evaluation cache (boardHash-keyed)
   private analysisCache = new Map<string, PositionAnalysisCacheEntry>();
-  private assistedMoveContext: AssistedMoveCacheContext | null = null;
   private predictionCache = new Map<string, Omit<MovePredictionResult, 'requestId' | 'cached'>>();
 
   // Persistent Match Slot
@@ -364,6 +359,10 @@ export class GameSessionManager extends EventEmitter {
   private hasUnsavedChanges = false;
   private gameResult: GameResult | null = null;
   private annotations: BoardAnnotation[] = [];
+  private boardSelection: BoardSelection | null = null;
+  private boardOverlay: BoardOverlay | null = null;
+  private pendingHumanQuestion: PendingHumanQuestion | null = null;
+  private lastEmittedBoardSignature = '';
   private localRegion: LocalRegion | null = null;
   private localTrialBaseTurn: number | null = null;
   private evaluation: PositionEvalSummary | null = null;
@@ -481,14 +480,6 @@ export class GameSessionManager extends EventEmitter {
     this.analysisCache.set(key, entry);
   }
 
-  getAssistedMoveContext(): AssistedMoveCacheContext | null {
-    return this.assistedMoveContext;
-  }
-
-  setAssistedMoveContext(ctx: AssistedMoveCacheContext | null): void {
-    this.assistedMoveContext = ctx;
-  }
-
   private isActiveHeatmapEnabled(): boolean {
     return this.workspaceMode === 'study' && this.studyCtx
       ? this.studyCtx.heatmapEnabled
@@ -520,14 +511,16 @@ export class GameSessionManager extends EventEmitter {
     if (this.workspaceMode === 'study' && this.studyCtx) {
       const study = this.studyCtx;
       let lockReason: string | undefined;
-      if (study.controlState === 'AGENT_CONVERSATION') {
-        lockReason = '老师讲解中，可继续追问或点回到白板';
+      if (study.controlState === 'AGENT_RUNNING') {
+        lockReason = '教练正在思考与分析中...';
       } else if (study.controlState === 'REGION_SELECTING') {
         lockReason = '请在棋盘上框选局部区域';
       } else if (this.isViewingVariation) {
         lockReason = '正在预览变化图（只读）';
       }
-      const isFree = study.controlState === 'FREE_STUDY' && !this.isViewingVariation;
+      const isFree =
+        (study.controlState === 'FREE_STUDY' || study.controlState === 'AWAITING_HUMAN_INPUT') &&
+        !this.isViewingVariation;
       return {
         canPlayMove: isFree && study.subMode === 'explore',
         canPass: isFree && study.subMode === 'explore',
@@ -546,8 +539,8 @@ export class GameSessionManager extends EventEmitter {
       lockReason = '对局已结束';
     } else if (this.controlState === 'AI_THINKING') {
       lockReason = 'AI 思考中';
-    } else if (this.controlState === 'AGENT_CONVERSATION') {
-      lockReason = '老师对话中，请先结束话题交还控制权';
+    } else if (this.controlState === 'AGENT_RUNNING') {
+      lockReason = '教练正在思考与分析中...';
     } else if (this.controlState === 'REGION_SELECTING') {
       lockReason = '请在棋盘上框选局部区域';
     } else if (this.isViewingVariation) {
@@ -557,7 +550,7 @@ export class GameSessionManager extends EventEmitter {
     }
 
     const canPlayMove =
-      this.controlState === 'USER_PLAYING' &&
+      (this.controlState === 'USER_PLAYING' || this.controlState === 'AWAITING_HUMAN_INPUT') &&
       isUserTurn &&
       !this.isViewingVariation &&
       this.gameResult === null;
@@ -620,6 +613,14 @@ export class GameSessionManager extends EventEmitter {
         hasUnsavedChanges: false,
         gameResult: null,
         annotations: study.annotations.map((a) => ({ ...a })),
+        boardSelection: study.boardSelection ? this.cloneBoardSelection(study.boardSelection) : null,
+        boardOverlay: study.boardOverlay ? this.cloneBoardOverlay(study.boardOverlay) : null,
+        pendingHumanQuestion: study.pendingHumanQuestion
+          ? {
+              ...study.pendingHumanQuestion,
+              options: study.pendingHumanQuestion.options.map((o) => ({ ...o }))
+            }
+          : null,
         localRegion: null,
         localTrialBaseTurn: null,
         evaluation: study.evaluation
@@ -658,6 +659,14 @@ export class GameSessionManager extends EventEmitter {
       hasUnsavedChanges: this.hasUnsavedChanges,
       gameResult: this.gameResult ? { ...this.gameResult } : null,
       annotations: this.annotations.map((a) => ({ ...a })),
+      boardSelection: this.boardSelection ? this.cloneBoardSelection(this.boardSelection) : null,
+      boardOverlay: this.boardOverlay ? this.cloneBoardOverlay(this.boardOverlay) : null,
+      pendingHumanQuestion: this.pendingHumanQuestion
+        ? {
+            ...this.pendingHumanQuestion,
+            options: this.pendingHumanQuestion.options.map((o) => ({ ...o }))
+          }
+        : null,
       localRegion: this.localRegion ? { ...this.localRegion } : null,
       localTrialBaseTurn: this.localTrialBaseTurn,
       evaluation: this.evaluation
@@ -1047,7 +1056,133 @@ export class GameSessionManager extends EventEmitter {
     };
   }
 
+  private cloneBoardSelection(sel: BoardSelection): BoardSelection {
+    return {
+      targetGroupCoords: [...sel.targetGroupCoords],
+      targetGroupIds: [...sel.targetGroupIds],
+      allowedPoints: [...sel.allowedPoints],
+      assumedSafeGroupIds: [...sel.assumedSafeGroupIds],
+      assumedSafeCoords: [...sel.assumedSafeCoords],
+      patchStones: sel.patchStones.map((s) => ({ ...s }))
+    };
+  }
+
+  private cloneBoardOverlay(overlay: BoardOverlay): BoardOverlay {
+    return {
+      annotations: overlay.annotations.map((a) => ({ ...a })),
+      highlightedPoints: [...overlay.highlightedPoints],
+      highlightedGroupCoords: [...overlay.highlightedGroupCoords],
+      ghostStones: overlay.ghostStones.map((s) => ({ ...s })),
+      ...(overlay.caption ? { caption: overlay.caption } : {})
+    };
+  }
+
+  private normalizeBoardSelection(raw: BoardSelection | null): BoardSelection | null {
+    if (!raw) return null;
+    const tree = this.getActiveTree();
+    const boardSize = tree.boardSize;
+    const model = buildBoardModel(tree.current.board);
+
+    const resolveGroupCoordsAndIds = (
+      inputCoords: string[],
+      inputIds: string[]
+    ): { coords: string[]; ids: string[] } => {
+      const matchedGroups = new Map<string, string[]>();
+      for (const rawId of inputIds) {
+        const g = model.groups.find((grp) => grp.id === rawId);
+        if (g) matchedGroups.set(g.id, g.stones);
+      }
+      for (const rawCoord of inputCoords) {
+        const upper = rawCoord.toUpperCase();
+        if (!gtpToPoint(upper, boardSize)) continue;
+        const g = model.groups.find((grp) => grp.stones.includes(upper));
+        if (g) matchedGroups.set(g.id, g.stones);
+      }
+      const ids = [...matchedGroups.keys()].sort();
+      const coordSet = new Set<string>();
+      for (const stones of matchedGroups.values()) {
+        for (const c of stones) coordSet.add(c);
+      }
+      return { coords: [...coordSet].sort(), ids };
+    };
+
+    const target = resolveGroupCoordsAndIds(raw.targetGroupCoords ?? [], raw.targetGroupIds ?? []);
+    const safe = resolveGroupCoordsAndIds(
+      raw.assumedSafeCoords ?? [],
+      raw.assumedSafeGroupIds ?? []
+    );
+
+    const allowedSet = new Set<string>();
+    for (const c of raw.allowedPoints ?? []) {
+      const upper = c.toUpperCase();
+      if (gtpToPoint(upper, boardSize)) allowedSet.add(upper);
+    }
+
+    const patchMap = new Map<string, StoneColor>();
+    for (const ps of raw.patchStones ?? []) {
+      const upper = ps.coord.toUpperCase();
+      if (gtpToPoint(upper, boardSize)) {
+        patchMap.set(upper, ps.player);
+      }
+    }
+    const patchStones: InitialStone[] = [...patchMap.entries()]
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([coord, player]) => ({ player, coord }));
+
+    const isEmpty =
+      target.coords.length === 0 &&
+      allowedSet.size === 0 &&
+      safe.coords.length === 0 &&
+      patchStones.length === 0;
+    if (isEmpty) return null;
+
+    return {
+      targetGroupCoords: target.coords,
+      targetGroupIds: target.ids,
+      allowedPoints: [...allowedSet].sort(),
+      assumedSafeGroupIds: safe.ids,
+      assumedSafeCoords: safe.coords,
+      patchStones
+    };
+  }
+
   private emitState(): void {
+    const activeHash = this.getActiveBoardHash();
+    const currentSig = `${this.workspaceMode}:${activeHash}`;
+    if (this.lastEmittedBoardSignature && currentSig !== this.lastEmittedBoardSignature) {
+      // Stale guard: board stones or workspace changed -> invalidate any pending HITL question & stale overlay
+      if (this.workspaceMode === 'study' && this.studyCtx) {
+        if (
+          this.studyCtx.pendingHumanQuestion &&
+          this.studyCtx.pendingHumanQuestion.boardHash !== activeHash
+        ) {
+          this.studyCtx.pendingHumanQuestion = null;
+          if (this.studyCtx.controlState === 'AWAITING_HUMAN_INPUT') {
+            this.studyCtx.controlState = 'FREE_STUDY';
+          }
+          this.studyCtx.boardOverlay = null;
+        }
+        if (this.studyCtx.boardSelection) {
+          this.studyCtx.boardSelection = this.normalizeBoardSelection(this.studyCtx.boardSelection);
+        }
+      } else {
+        if (this.pendingHumanQuestion && this.pendingHumanQuestion.boardHash !== activeHash) {
+          this.pendingHumanQuestion = null;
+          if (this.controlState === 'AWAITING_HUMAN_INPUT') {
+            this.controlState = this.gameResult !== null ? 'GAME_OVER' : 'USER_PLAYING';
+          }
+          this.boardOverlay = null;
+        }
+        if (this.boardSelection) {
+          this.boardSelection = this.normalizeBoardSelection(this.boardSelection);
+        }
+      }
+      this.emit('boardMutated', {
+        workspaceMode: this.workspaceMode,
+        boardHash: activeHash
+      });
+    }
+    this.lastEmittedBoardSignature = currentSig;
     this.emit('stateChange', this.getSnapshot());
   }
 
@@ -1117,7 +1252,6 @@ export class GameSessionManager extends EventEmitter {
     }
 
     this.annotations = [];
-    this.assistedMoveContext = null;
     this.hasUnsavedChanges = true;
     this.controlState = 'AI_THINKING';
     this.emitState();
@@ -1153,7 +1287,6 @@ export class GameSessionManager extends EventEmitter {
     }
 
     this.annotations = [];
-    this.assistedMoveContext = null;
     this.hasUnsavedChanges = true;
 
     if (this.tree.isDoublePass()) {
@@ -1215,7 +1348,6 @@ export class GameSessionManager extends EventEmitter {
     }
 
     this.annotations = [];
-    this.assistedMoveContext = null;
     this.hasUnsavedChanges = true;
     this.emitState();
     this.scheduleHeatmapRefresh();
@@ -1394,7 +1526,6 @@ export class GameSessionManager extends EventEmitter {
     this.generationId++;
     this.workspaceMode = 'match';
     this.studyCtx = null;
-    this.assistedMoveContext = null;
     this.matchHeatmapEnabled = false;
     this.heatmapLoading = false;
     this.gameId = generateGameId(options.boardSize);
@@ -1416,6 +1547,9 @@ export class GameSessionManager extends EventEmitter {
     this.isViewingVariation = false;
     this.gameResult = null;
     this.annotations = [];
+    this.boardSelection = null;
+    this.boardOverlay = null;
+    this.pendingHumanQuestion = null;
     this.localRegion = null;
     this.localTrialBaseTurn = null;
     this.evaluation = null;
@@ -1446,7 +1580,6 @@ export class GameSessionManager extends EventEmitter {
     this.generationId++;
     this.workspaceMode = 'match';
     this.studyCtx = null;
-    this.assistedMoveContext = null;
     this.matchHeatmapEnabled = false;
     this.heatmapLoading = false;
     this.gameId = saved.meta.gameId;
@@ -1461,9 +1594,15 @@ export class GameSessionManager extends EventEmitter {
       initialPlayer: saved.initialPlayer
     });
     this.chatMessages = saved.chatMessages.map((m) => ({ ...m }));
+    this.boardSelection = null;
+    this.boardOverlay = null;
+    this.pendingHumanQuestion = null;
     this.boardMode = 'normal_play';
     this.isViewingVariation = false;
     this.annotations = [];
+    this.boardSelection = null;
+    this.boardOverlay = null;
+    this.pendingHumanQuestion = null;
     this.localRegion = null;
     this.localTrialBaseTurn = null;
     this.evaluation = null;
@@ -1511,7 +1650,7 @@ export class GameSessionManager extends EventEmitter {
     if (this.workspaceMode === 'match') {
       // If triggered by Agent tool during match chat, migrate the latest user prompt
       // to ephemeral study chat so the suspended match chat stays completely clean.
-      if (options.fromAgent && this.controlState === 'AGENT_CONVERSATION') {
+      if (options.fromAgent && this.controlState === 'AGENT_RUNNING') {
         const last = this.chatMessages[this.chatMessages.length - 1];
         if (last && last.role === 'user') {
           carriedMessages.push(this.chatMessages.pop()!);
@@ -1568,8 +1707,11 @@ export class GameSessionManager extends EventEmitter {
       komi,
       subMode,
       brush: 'B',
-      controlState: options.fromAgent ? 'AGENT_CONVERSATION' : 'FREE_STUDY',
+      controlState: options.fromAgent ? 'AGENT_RUNNING' : 'FREE_STUDY',
       annotations: (options.annotations ?? []).map((a) => ({ ...a })),
+      boardSelection: null,
+      boardOverlay: null,
+      pendingHumanQuestion: null,
       evaluation: null,
       cachedTurnEvals: new Map(),
       chatMessages: carriedMessages,
@@ -1599,8 +1741,12 @@ export class GameSessionManager extends EventEmitter {
     if (this.workspaceMode !== 'study' || !this.studyCtx) {
       throw new SessionError('BOARD_LOCKED', '当前未处于摆棋白板模式');
     }
-    if (requireFree && this.studyCtx.controlState !== 'FREE_STUDY') {
-      throw new SessionError('BOARD_LOCKED', '老师讲解中，请先点击回到白板后再编辑');
+    if (
+      requireFree &&
+      this.studyCtx.controlState !== 'FREE_STUDY' &&
+      this.studyCtx.controlState !== 'AWAITING_HUMAN_INPUT'
+    ) {
+      throw new SessionError('BOARD_LOCKED', '教练正在思考与分析中，请稍候再编辑');
     }
     return this.studyCtx;
   }
@@ -1819,6 +1965,83 @@ export class GameSessionManager extends EventEmitter {
     });
   }
 
+  /**
+   * Incremental patch on the study whiteboard (adds/removes stones and/or changes nextPlayer)
+   * without rewriting all stones from scratch. Automatically copies current match into study if needed.
+   */
+  studyPatchPosition(options: {
+    addStones?: InitialStone[];
+    removeCoords?: string[];
+    nextPlayer?: StoneColor;
+    annotations?: BoardAnnotation[];
+    fromAgent?: boolean;
+  }): SessionStateSnapshot {
+    if (this.workspaceMode !== 'study' || !this.studyCtx) {
+      this.enterStudyMode({
+        copyFromMatch: true,
+        subMode: 'explore',
+        fromAgent: options.fromAgent
+      });
+    }
+    const study = this.assertInStudy(!options.fromAgent);
+    const boardSize = study.tree.boardSize;
+
+    const stoneMap = new Map<string, StoneColor>();
+    for (const s of boardToInitialStones(study.tree.current.board)) {
+      stoneMap.set(s.coord.toUpperCase(), s.player);
+    }
+
+    for (const rawCoord of options.removeCoords ?? []) {
+      const coord = rawCoord.toUpperCase();
+      if (!gtpToPoint(coord, boardSize)) {
+        throw new SessionError(
+          'ILLEGAL_MOVE',
+          `删除坐标 ${rawCoord} 超出 ${boardSize}×${boardSize} 棋盘范围`
+        );
+      }
+      stoneMap.delete(coord);
+    }
+
+    for (const item of options.addStones ?? []) {
+      const coord = item.coord.toUpperCase();
+      if (!gtpToPoint(coord, boardSize)) {
+        throw new SessionError(
+          'ILLEGAL_MOVE',
+          `添加棋子坐标 ${item.coord} 超出 ${boardSize}×${boardSize} 棋盘范围`
+        );
+      }
+      stoneMap.set(coord, item.player);
+    }
+
+    const nextStones: InitialStone[] = [...stoneMap.entries()].map(([coord, player]) => ({
+      player,
+      coord
+    }));
+    const validated = validateInitialBoard(boardSize, nextStones);
+    if (!validated.ok) {
+      throw new SessionError('ILLEGAL_MOVE', validated.message);
+    }
+
+    const nextPlayer = options.nextPlayer ?? study.tree.nextPlayer;
+    study.tree = new GameTree(boardSize, {
+      initialStones: validated.normalizedStones,
+      initialPlayer: nextPlayer
+    });
+    study.subMode = 'explore';
+    study.sgfReplay = undefined;
+    study.activePattern = undefined;
+    study.redoMoves = [];
+    study.evaluation = null;
+    if (options.annotations) {
+      study.annotations = options.annotations.map((a) => ({ ...a }));
+    } else {
+      study.annotations = [];
+    }
+    this.emitState();
+    this.scheduleHeatmapRefresh();
+    return this.getSnapshot();
+  }
+
   importSgfToStudy(
     sgfContent: string,
     fromAgent = false
@@ -1861,19 +2084,123 @@ export class GameSessionManager extends EventEmitter {
 
   studyLoadPattern(
     pattern: PatternRecord,
-    fromAgent = false
+    fromAgent = false,
+    options?: { includeMoves?: boolean }
   ): { snapshot: SessionStateSnapshot; meta: SgfReplayMeta; pattern: PatternSummary } {
     const { meta } = this.importSgfToStudy(pattern.clean_sgf, fromAgent);
     const summary = toPatternSummary(pattern);
     if (this.studyCtx) {
       this.studyCtx.activePattern = summary;
+      if (options?.includeMoves === false) {
+        this.studyCtx.sgfReplay = undefined;
+      }
     }
     this.emitState();
     return {
       snapshot: this.getSnapshot(),
-      meta,
+      meta: options?.includeMoves === false
+        ? { ...meta, hasBranches: false, totalSteps: 0, branches: [] }
+        : meta,
       pattern: summary
     };
+  }
+
+  /**
+   * Direct KataGo best-move execution for the `/next` slash command (bypasses LLM completely).
+   * Works in both match mode (plays user's move then triggers AI reply) and study mode (plays 1 ply).
+   */
+  async playBestMoveViaKataGo(): Promise<{
+    workspaceMode: WorkspaceMode;
+    playedPlayer: StoneColor;
+    playedCoord: MoveCoord;
+    aiReplyCoord?: MoveCoord;
+    turn: number;
+  }> {
+    if (this.workspaceMode === 'study' && this.studyCtx) {
+      if (this.studyCtx.controlState !== 'FREE_STUDY') {
+        throw new SessionError('BOARD_LOCKED', '当前白板正在忙碌，无法执行 /next');
+      }
+      if (this.studyCtx.subMode === 'setup') {
+        this.studySetSubMode('explore');
+      }
+      const tree = this.studyCtx.tree;
+      const playedPlayer = tree.nextPlayer;
+      const coord = await this.selectBestMoveForCurrentBoard(tree, this.studyCtx.komi, null);
+      const afterSnap =
+        coord === 'pass' ? await this.userPass() : await this.userPlayMove(coord);
+      return {
+        workspaceMode: 'study',
+        playedPlayer,
+        playedCoord: coord,
+        turn: afterSnap.turn
+      };
+    }
+
+    this.assertCanUserOperateBoard();
+    const playedPlayer = this.tree.nextPlayer;
+    const turnBefore = this.tree.turn;
+    const coord = await this.selectBestMoveForCurrentBoard(this.tree, this.komi, this.localRegion);
+    const afterSnap =
+      coord === 'pass' ? await this.userPass() : await this.userPlayMove(coord);
+    const aiReplyCoord =
+      afterSnap.turn >= turnBefore + 2 ? afterSnap.lastMove?.coord : undefined;
+    return {
+      workspaceMode: 'match',
+      playedPlayer,
+      playedCoord: coord,
+      aiReplyCoord,
+      turn: afterSnap.turn
+    };
+  }
+
+  private async selectBestMoveForCurrentBoard(
+    tree: GameTree,
+    komi: number,
+    localRegion: LocalRegion | null
+  ): Promise<MoveCoord> {
+    const ctx: AiMoveContext = {
+      boardSize: tree.boardSize,
+      initialStones: tree.initialStones,
+      initialPlayer: tree.initialPlayer,
+      moves: tree.moves.map((m) => ({ player: m.player, coord: m.coord })),
+      nextPlayer: tree.nextPlayer,
+      board: tree.getBoardClone(),
+      prevBoardHashBeforeOpponent: tree.getPrevBoardHashBeforeOpponent(),
+      localRegion
+    };
+
+    if (!this.katagoEngine) {
+      return defaultM1AiMoveProvider(ctx);
+    }
+
+    const allowMoves = localRegion
+      ? buildBidirectionalAllowMoves(tree.boardSize, localRegion, 12)
+      : undefined;
+    const initialStonesTuple =
+      ctx.initialStones.length > 0
+        ? ctx.initialStones.map((s) => [s.player, s.coord] as ['B' | 'W', string])
+        : undefined;
+    const initialPlayerOpt =
+      ctx.initialStones.length > 0 || ctx.initialPlayer === 'W'
+        ? ctx.initialPlayer
+        : undefined;
+
+    const result = await this.katagoEngine.analyze({
+      id: `slash_next_${this.gameId}_t${tree.turn}_${Date.now()}`,
+      boardXSize: tree.boardSize,
+      boardYSize: tree.boardSize,
+      rules: 'chinese',
+      komi,
+      initialStones: initialStonesTuple,
+      initialPlayer: initialPlayerOpt,
+      moves: ctx.moves.map((m) => [m.player, m.coord]),
+      maxVisits: 160,
+      allowMoves
+    });
+
+    const topMove = result.response.moveInfos[0]?.move;
+    if (!topMove || topMove.toLowerCase() === 'pass') return 'pass';
+    return topMove.toUpperCase();
   }
 
   sgfStep(options: { step?: number; delta?: number }): SessionStateSnapshot {
@@ -2116,18 +2443,49 @@ export class GameSessionManager extends EventEmitter {
     };
 
     if (this.workspaceMode === 'study' && this.studyCtx) {
-      this.studyCtx.controlState = 'AGENT_CONVERSATION';
+      this.studyCtx.controlState = 'AGENT_RUNNING';
       this.studyCtx.chatMessages.push(msg);
       this.emitState();
       return msg;
     }
 
     this.hadUnsavedBeforeLastUserChat = this.hasUnsavedChanges;
-    this.controlState = 'AGENT_CONVERSATION';
+    this.controlState = 'AGENT_RUNNING';
     this.chatMessages.push(msg);
     this.hasUnsavedChanges = true;
     this.emitState();
     return msg;
+  }
+
+  /**
+   * Append a user slash command and its deterministic system reply without locking the board
+   * or invoking the LLM.
+   */
+  appendSlashCommandExchange(
+    userText: string,
+    replyText: string,
+    extras?: { choices?: AgentChoice[] }
+  ): void {
+    const now = new Date().toISOString();
+    const userMsg: ChatMessage = {
+      id: randomUUID(),
+      role: 'user',
+      content: userText,
+      timestamp: now
+    };
+    const replyMsg: ChatMessage = {
+      id: randomUUID(),
+      role: 'assistant',
+      content: replyText,
+      timestamp: now,
+      choices: extras?.choices
+    };
+    if (this.workspaceMode === 'study' && this.studyCtx) {
+      this.studyCtx.chatMessages.push(userMsg, replyMsg);
+    } else {
+      this.chatMessages.push(userMsg, replyMsg);
+    }
+    this.emitState();
   }
 
   appendAssistantMessage(
@@ -2151,57 +2509,41 @@ export class GameSessionManager extends EventEmitter {
 
     this.chatMessages.push(msg);
     this.hasUnsavedChanges = true;
-    // Stay strictly in AGENT_CONVERSATION until explicit releaseBoardControl
     this.emitState();
     return msg;
   }
 
-  /**
-   * Teacher plays a move on behalf of the user while keeping the board locked in AGENT_CONVERSATION
-   * so the user can inspect the move and ask "why?" before letting AI opponent respond.
-   */
-  assistPlayMoveForUser(coord: string): SessionStateSnapshot {
-    if (this.workspaceMode === 'study') {
-      throw new SessionError('BOARD_LOCKED', '白板模式不支持代走对局，请使用自由试下或摆子工具');
-    }
-    if (this.controlState !== 'AGENT_CONVERSATION') {
-      throw new SessionError('BOARD_LOCKED', '仅在老师对话态下允许代走');
-    }
-    if (this.tree.nextPlayer !== this.userColor) {
-      throw new SessionError('ILLEGAL_MOVE', '当前并非用户回合，无法代走');
-    }
-    const outcome = this.tree.playMove(coord);
-    if (!outcome.ok) {
-      throw new SessionError('ILLEGAL_MOVE', outcome.message);
-    }
-    this.annotations = [{ coord, kind: 'circle', color: 'green' }];
-    this.hasUnsavedChanges = true;
-    this.emitState();
-    return this.getSnapshot();
-  }
-
   enterRegionSelecting(): void {
     if (this.workspaceMode === 'study' && this.studyCtx) {
-      if (this.studyCtx.controlState !== 'AGENT_CONVERSATION') {
-        throw new SessionError('BOARD_LOCKED', '仅在老师对话态下允许进入区域框选');
+      if (this.studyCtx.controlState === 'AGENT_RUNNING') {
+        throw new SessionError('BOARD_LOCKED', '教练正在思考中，请稍候再框选区域');
       }
       this.studyCtx.controlState = 'REGION_SELECTING';
       this.emitState();
       return;
     }
-    if (this.controlState !== 'AGENT_CONVERSATION') {
-      throw new SessionError('BOARD_LOCKED', '仅在老师对话态下允许进入区域框选');
+    if (this.controlState === 'AI_THINKING' || this.controlState === 'GAME_OVER') {
+      throw new SessionError('BOARD_LOCKED', '当前状态不允许进入区域框选');
     }
     this.controlState = 'REGION_SELECTING';
     this.emitState();
   }
 
   submitSelectedRegion(region: LocalRegion): void {
+    if (this.workspaceMode === 'study' && this.studyCtx) {
+      if (this.studyCtx.controlState !== 'REGION_SELECTING') {
+        throw new SessionError('BOARD_LOCKED', '当前未处于区域框选状态');
+      }
+      this.localRegion = region;
+      this.studyCtx.controlState = 'FREE_STUDY';
+      this.emitState();
+      return;
+    }
     if (this.controlState !== 'REGION_SELECTING') {
       throw new SessionError('BOARD_LOCKED', '当前未处于区域框选状态');
     }
     this.localRegion = region;
-    this.controlState = 'AGENT_CONVERSATION';
+    this.controlState = this.gameResult !== null ? 'GAME_OVER' : 'USER_PLAYING';
     this.emitState();
   }
 
@@ -2213,6 +2555,124 @@ export class GameSessionManager extends EventEmitter {
       this.annotations = cloned;
     }
     this.emitState();
+  }
+
+  setBoardSelection(selection: BoardSelection | null): SessionStateSnapshot {
+    const normalized = this.normalizeBoardSelection(selection);
+    if (this.workspaceMode === 'study' && this.studyCtx) {
+      this.studyCtx.boardSelection = normalized;
+    } else {
+      this.boardSelection = normalized;
+    }
+    this.emitState();
+    return this.getSnapshot();
+  }
+
+  getBoardSelection(): BoardSelection | null {
+    const sel =
+      this.workspaceMode === 'study' && this.studyCtx
+        ? this.studyCtx.boardSelection
+        : this.boardSelection;
+    return sel ? this.cloneBoardSelection(sel) : null;
+  }
+
+  setBoardOverlay(overlay: BoardOverlay | null): SessionStateSnapshot {
+    const cloned = overlay ? this.cloneBoardOverlay(overlay) : null;
+    if (this.workspaceMode === 'study' && this.studyCtx) {
+      this.studyCtx.boardOverlay = cloned;
+      this.studyCtx.annotations = cloned ? cloned.annotations.map((a) => ({ ...a })) : [];
+    } else {
+      this.boardOverlay = cloned;
+      this.annotations = cloned ? cloned.annotations.map((a) => ({ ...a })) : [];
+    }
+    this.emitState();
+    return this.getSnapshot();
+  }
+
+  clearBoardOverlay(): SessionStateSnapshot {
+    return this.setBoardOverlay(null);
+  }
+
+  enterAwaitingHumanInput(
+    question: PendingHumanQuestion,
+    extras?: { variations?: VariationCard[] }
+  ): SessionStateSnapshot {
+    const cloned: PendingHumanQuestion = {
+      ...question,
+      options: question.options.map((o) => ({ ...o }))
+    };
+    const msg: ChatMessage = {
+      id: randomUUID(),
+      role: 'assistant',
+      content: cloned.question,
+      timestamp: cloned.createdAt,
+      variations: extras?.variations
+    };
+
+    if (this.workspaceMode === 'study' && this.studyCtx) {
+      this.studyCtx.pendingHumanQuestion = cloned;
+      this.studyCtx.controlState = 'AWAITING_HUMAN_INPUT';
+      this.studyCtx.chatMessages.push(msg);
+    } else {
+      this.pendingHumanQuestion = cloned;
+      this.controlState = 'AWAITING_HUMAN_INPUT';
+      this.chatMessages.push(msg);
+      this.hasUnsavedChanges = true;
+    }
+    this.emitState();
+    return this.getSnapshot();
+  }
+
+  resumeFromHumanInput(userReplyText: string): void {
+    const msg: ChatMessage = {
+      id: randomUUID(),
+      role: 'user',
+      content: userReplyText,
+      timestamp: new Date().toISOString()
+    };
+    if (this.workspaceMode === 'study' && this.studyCtx) {
+      this.studyCtx.pendingHumanQuestion = null;
+      this.studyCtx.controlState = 'AGENT_RUNNING';
+      this.studyCtx.chatMessages.push(msg);
+    } else {
+      this.pendingHumanQuestion = null;
+      this.controlState = 'AGENT_RUNNING';
+      this.chatMessages.push(msg);
+      this.hasUnsavedChanges = true;
+    }
+    this.emitState();
+  }
+
+  cancelPendingHumanQuestion(noticeText?: string): SessionStateSnapshot {
+    if (this.workspaceMode === 'study' && this.studyCtx) {
+      this.studyCtx.pendingHumanQuestion = null;
+      if (this.studyCtx.controlState === 'AWAITING_HUMAN_INPUT') {
+        this.studyCtx.controlState = 'FREE_STUDY';
+      }
+      if (noticeText) {
+        this.studyCtx.chatMessages.push({
+          id: randomUUID(),
+          role: 'assistant',
+          content: noticeText,
+          timestamp: new Date().toISOString()
+        });
+      }
+    } else {
+      this.pendingHumanQuestion = null;
+      if (this.controlState === 'AWAITING_HUMAN_INPUT') {
+        this.controlState = this.gameResult !== null ? 'GAME_OVER' : 'USER_PLAYING';
+      }
+      if (noticeText) {
+        this.chatMessages.push({
+          id: randomUUID(),
+          role: 'assistant',
+          content: noticeText,
+          timestamp: new Date().toISOString()
+        });
+      }
+    }
+    this.emitState();
+    return this.getSnapshot();
   }
 
   setPreviewLocalRegion(region: LocalRegion | null): void {
@@ -2323,47 +2783,28 @@ export class GameSessionManager extends EventEmitter {
   }
 
   /**
-   * Explicit, integrity-checked exit from AGENT_CONVERSATION back to USER_PLAYING / FREE_STUDY / GAME_OVER.
-   * Prevents releasing control in match mode while the board is in an invalid half-turn.
+   * Unlock board automatically after Agent finishes thinking/tool execution.
    */
-  async releaseBoardControl(options?: ReleaseControlOptions): Promise<SessionStateSnapshot> {
+  exitAgentConversation(): SessionStateSnapshot {
     if (this.workspaceMode === 'study' && this.studyCtx) {
-      this.studyCtx.controlState = 'FREE_STUDY';
-      this.emitState();
+      if (this.studyCtx.controlState === 'AGENT_RUNNING') {
+        this.studyCtx.controlState = 'FREE_STUDY';
+        this.emitState();
+      }
       return this.getSnapshot();
     }
 
-    if (this.gameResult !== null) {
-      this.controlState = 'GAME_OVER';
+    if (this.controlState === 'AGENT_RUNNING') {
+      this.controlState = this.gameResult !== null ? 'GAME_OVER' : 'USER_PLAYING';
       this.emitState();
-      return this.getSnapshot();
     }
-
-    if (this.tree.nextPlayer !== this.userColor) {
-      if (options?.onPendingAiTurn === 'undo_assisted_move') {
-        this.tree.rollback(1);
-        this.annotations = [];
-        this.assistedMoveContext = null;
-        this.controlState = 'USER_PLAYING';
-        this.emitState();
-        this.scheduleHeatmapRefresh();
-        return this.getSnapshot();
-      }
-      if (options?.onPendingAiTurn === 'let_ai_play') {
-        this.assistedMoveContext = null;
-        this.controlState = 'AI_THINKING';
-        this.emitState();
-        await this.triggerAiTurn();
-        return this.getSnapshot();
-      }
-      throw new SessionError(
-        'BOARD_LOCKED',
-        '当前轮到对手落子，必须先让对手应对或撤回代走，不能直接解锁棋盘'
-      );
-    }
-
-    this.controlState = 'USER_PLAYING';
-    this.emitState();
     return this.getSnapshot();
+  }
+
+  /**
+   * Legacy compatibility alias for exiting AGENT_RUNNING back to resting state.
+   */
+  async releaseBoardControl(): Promise<SessionStateSnapshot> {
+    return this.exitAgentConversation();
   }
 }

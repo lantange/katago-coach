@@ -381,7 +381,8 @@ export const KataGoBackendModal: React.FC<{
 
   const [checking, setChecking] = useState(false);
   const [colabCheck, setColabCheck] = useState<ColabCheckStatus | null>(null);
-  const [busy, setBusy] = useState(false);
+  const [busyAction, setBusyAction] = useState<'local' | 'connect' | 'deploy' | 'stop' | null>(null);
+  const busy = busyAction !== null;
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
 
@@ -406,7 +407,7 @@ export const KataGoBackendModal: React.FC<{
   }, [selectedTab, runColabCheck]);
 
   const handleSwitchLocal = async () => {
-    setBusy(true);
+    setBusyAction('local');
     setErrorMsg(null);
     setSuccessMsg(null);
     try {
@@ -427,12 +428,12 @@ export const KataGoBackendModal: React.FC<{
     } catch (err) {
       setErrorMsg(`切换失败：${err instanceof Error ? err.message : String(err)}`);
     } finally {
-      setBusy(false);
+      setBusyAction(null);
     }
   };
 
   const handleConnectExistingColab = async () => {
-    setBusy(true);
+    setBusyAction('connect');
     setErrorMsg(null);
     setSuccessMsg(null);
     try {
@@ -454,12 +455,12 @@ export const KataGoBackendModal: React.FC<{
     } catch (err) {
       setErrorMsg(`连接失败：${err instanceof Error ? err.message : String(err)}`);
     } finally {
-      setBusy(false);
+      setBusyAction(null);
     }
   };
 
   const handleDeployColab = async () => {
-    setBusy(true);
+    setBusyAction('deploy');
     setErrorMsg(null);
     setSuccessMsg(null);
     try {
@@ -483,7 +484,31 @@ export const KataGoBackendModal: React.FC<{
     } catch (err) {
       setErrorMsg(`部署请求失败：${err instanceof Error ? err.message : String(err)}`);
     } finally {
-      setBusy(false);
+      setBusyAction(null);
+    }
+  };
+
+  const handleStopColab = async () => {
+    setBusyAction('stop');
+    setErrorMsg(null);
+    setSuccessMsg(null);
+    try {
+      const res = await fetch('/api/katago/colab/stop', { method: 'POST' });
+      const data = (await res.json()) as { ok?: boolean; message?: string; error?: string };
+      if (!res.ok || !data.ok) {
+        setErrorMsg(data.error ?? '释放 Colab 实例失败');
+        await runColabCheck();
+        return;
+      }
+      await onRefreshBackend();
+      await runColabCheck();
+      const msg = data.message ?? 'Google Colab GPU 实例已释放。';
+      setSuccessMsg(msg);
+      onSuccessToast(msg);
+    } catch (err) {
+      setErrorMsg(`释放请求失败：${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setBusyAction(null);
     }
   };
 
@@ -651,9 +676,14 @@ export const KataGoBackendModal: React.FC<{
               )}
             </div>
 
-            {busy && (
+            {busyAction === 'deploy' && (
               <div className="backend-status-banner info">
                 正在 Google Colab 上申请 GPU、部署 KataGo 与 Cloudflare Tunnel 并验证连通性（约需 20–45 秒），请稍候...
+              </div>
+            )}
+            {busyAction === 'stop' && (
+              <div className="backend-status-banner info">
+                正在释放 Google Colab GPU 实例（执行 colab stop），请稍候...
               </div>
             )}
           </div>
@@ -682,6 +712,18 @@ export const KataGoBackendModal: React.FC<{
                   直接连接已有隧道
                 </button>
               )}
+              {(colabCheck?.sessionActive ||
+                colabCheck?.tunnelHealthy ||
+                backend?.mode === 'colab') && (
+                <button
+                  className="btn btn-danger"
+                  disabled={busy || checking}
+                  title="立即停止 Colab GPU 会话（colab stop -s katago-gpu），避免继续消耗算力"
+                  onClick={() => void handleStopColab()}
+                >
+                  {busyAction === 'stop' ? '释放中...' : '释放 Colab 实例'}
+                </button>
+              )}
               <button
                 className="btn btn-primary"
                 disabled={busy || checking || !colabCheck?.ready}
@@ -692,7 +734,7 @@ export const KataGoBackendModal: React.FC<{
                 }
                 onClick={() => void handleDeployColab()}
               >
-                {busy
+                {busyAction === 'deploy'
                   ? '部署中...'
                   : colabCheck?.tunnelHealthy
                     ? '重新部署 Colab 后端'

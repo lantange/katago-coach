@@ -146,7 +146,7 @@ describe('PatternLibrary', () => {
     expect(summary.total).toBe(0);
   });
 
-  it('integrates with Coach tools search_go_patterns and load_go_pattern', async () => {
+  it('integrates with Coach tools search_go_patterns, read_go_pattern, and edit_whiteboard', async () => {
     const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'katago-pattern-test-'));
     const storage = new GameStorage(tmpDir);
     const katagoEngine = new MockKataGoEngine();
@@ -167,9 +167,20 @@ describe('PatternLibrary', () => {
     expect(items[0].id).toBe('sgf_joseki_1');
     expect(items[0].clean_sgf).toBeUndefined();
 
-    const loadRes = await scheduler.schedule(
-      'load_go_pattern',
+    // Read content without mutating board
+    const readRes = await scheduler.schedule(
+      'read_go_pattern',
       { patternId: 'sgf_joseki_1' },
+      { session, katagoEngine, patternLibrary: lib, collector }
+    );
+    expect(readRes.ok).toBe(true);
+    expect(readRes.data?.totalMainlineSteps).toBe(3);
+    expect(session.getSnapshot().workspaceMode).toBe('match');
+
+    // Load confirmed pattern onto whiteboard via unified edit_whiteboard
+    const loadRes = await scheduler.schedule(
+      'edit_whiteboard',
+      { operation: 'load_pattern', patternId: 'sgf_joseki_1' },
       { session, katagoEngine, patternLibrary: lib, collector }
     );
     expect(loadRes.ok).toBe(true);

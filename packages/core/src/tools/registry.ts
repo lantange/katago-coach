@@ -6,6 +6,7 @@ import type { GameSessionManager } from '../game/sessionManager.js';
 import { SessionError } from '../game/sessionManager.js';
 import { KataGoEngineError, type KataGoEngine } from '../katago/types.js';
 import type { PatternLibrary } from '../patterns/patternLibrary.js';
+import type { SkillManager } from '../skills/skillManager.js';
 
 export type GeminiFunctionDeclaration = FunctionDeclaration;
 
@@ -18,6 +19,7 @@ export interface ToolContext {
   session: GameSessionManager;
   katagoEngine: KataGoEngine;
   patternLibrary?: PatternLibrary;
+  skillManager?: SkillManager;
   collector: ToolTurnCollector;
 }
 

@@ -8,6 +8,7 @@ import {
   StoneColorSchema
 } from '../types/go.js';
 import {
+  BoardSelectionSchema,
   StudyBrushSchema,
   StudySubModeSchema,
   type MovePredictionResult,
@@ -146,6 +147,22 @@ export const ClientMessageSchema = z.discriminatedUnion('type', [
   z.object({
     type: z.literal('USER_SGF_SELECT_BRANCH'),
     branchIndex: z.number().int().min(0)
+  }),
+  // v0.3 Stage 2: Editor Selection, Board Overlay & Universal HITL
+  z.object({
+    type: z.literal('USER_UPDATE_SELECTION'),
+    selection: BoardSelectionSchema.nullable()
+  }),
+  z.object({
+    type: z.literal('USER_CLEAR_OVERLAY')
+  }),
+  z.object({
+    type: z.literal('USER_RESPOND_HUMAN_QUESTION'),
+    questionId: z.string().min(1),
+    selectedOptionIds: z.array(z.string()).optional(),
+    freeText: z.string().optional(),
+    includeBoardSelection: z.boolean().optional(),
+    cancel: z.boolean().optional()
   })
 ]);
 export type ClientMessage = z.infer<typeof ClientMessageSchema>;

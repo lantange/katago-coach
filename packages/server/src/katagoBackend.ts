@@ -156,6 +156,31 @@ export async function getColabSessionUrl(sessionName = 'katago-gpu'): Promise<st
   }
 }
 
+export async function stopColabSession(
+  sessionName = 'katago-gpu'
+): Promise<{ stopped: boolean; output: string }> {
+  try {
+    const { stdout, stderr } = await execFileAsync('colab', ['stop', '-s', sessionName], {
+      timeout: 30_000,
+      env: { ...process.env }
+    });
+    const output = `${stdout}\n${stderr}`.trim();
+    return { stopped: true, output };
+  } catch (err: unknown) {
+    const detail =
+      typeof err === 'object' && err !== null && 'stderr' in err
+        ? String((err as { stderr?: unknown }).stderr ?? '').trim()
+        : err instanceof Error
+          ? err.message
+          : String(err);
+    // Treat "session not found / no active session" as already stopped
+    if (/not found|no active|no session|does not exist/i.test(detail)) {
+      return { stopped: true, output: detail };
+    }
+    throw new Error(detail || '释放 Colab 实例失败');
+  }
+}
+
 export async function pingColabKeepalive(sessionName = 'katago-gpu'): Promise<boolean> {
   return new Promise<boolean>((resolve) => {
     const child = spawn('colab', ['exec', '-s', sessionName], {

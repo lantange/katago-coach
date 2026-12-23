@@ -1,7 +1,12 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
-import type { SessionStateSnapshot, VariationCard } from '@katago-coach/shared';
+import {
+  filterSlashCommands,
+  type SessionStateSnapshot,
+  type SlashCommandSpec,
+  type VariationCard
+} from '@katago-coach/shared';
 import type { ToolStatusState } from '../store/useGameStore';
 
 interface ChatPanelProps {
@@ -9,21 +14,29 @@ interface ChatPanelProps {
   toolStatus: ToolStatusState | null;
   onSendMessage: (text: string) => void;
   onSelectChoice: (choiceId: string) => void;
+  onRespondHumanQuestion: (payload: {
+    questionId: string;
+    selectedOptionIds?: string[];
+    freeText?: string;
+    includeBoardSelection?: boolean;
+    cancel?: boolean;
+  }) => void;
+  onOpenSelectionTool: () => void;
   onOpenVariation: (card: VariationCard) => void;
 }
 
 const MATCH_QUICK_PROMPTS = [
-  '请你帮我下这一步',
+  '下一步建议下在哪里？',
   '点评一下当前局面',
-  '开启领地热力图看看谁地盘大',
-  '演示一下什么是征子'
+  '检查角上这块棋有没有过 Benson 活棋',
+  '帮我找一道 10k 死活题'
 ];
 
 const STUDY_QUICK_PROMPTS = [
   '点评一下白板上的局面',
-  '开启领地热力图看看',
+  '检查当前盘面的棋块气数与 Benson 状态',
   '帮我演示什么是倒扑',
-  '回到刚才挂起的实战'
+  '/next'
 ];
 
 export const ChatPanel: React.FC<ChatPanelProps> = ({
@@ -31,14 +44,84 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
   toolStatus,
   onSendMessage,
   onSelectChoice,
+  onRespondHumanQuestion,
+  onOpenSelectionTool,
   onOpenVariation
 }) => {
   const [input, setInput] = useState('');
+  const [slashDismissed, setSlashDismissed] = useState(false);
+  const [slashActiveIdx, setSlashActiveIdx] = useState(0);
+  const [multiSelectedIds, setMultiSelectedIds] = useState<string[]>([]);
   const bottomRef = useRef<HTMLDivElement | null>(null);
+  const inputRef = useRef<HTMLInputElement | null>(null);
+
+  const pendingQ = state.pendingHumanQuestion;
+
+  useEffect(() => {
+    setMultiSelectedIds([]);
+  }, [pendingQ?.questionId]);
+
+  const slashSuggestions = useMemo(
+    () => (slashDismissed ? [] : filterSlashCommands(input)),
+    [input, slashDismissed]
+  );
+  const showSlashPopup = slashSuggestions.length > 0 && !state.controlState.startsWith('AI_');
+
+  useEffect(() => {
+    setSlashActiveIdx(0);
+  }, [input]);
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [state.chatMessages.length, toolStatus?.summary]);
+
+  const applySlashSuggestion = (cmd: SlashCommandSpec, submitIfNoArgs: boolean) => {
+    if (cmd.needsArgs) {
+      setInput(`${cmd.name} `);
+      setSlashDismissed(true);
+      inputRef.current?.focus();
+      return;
+    }
+    if (submitIfNoArgs) {
+      onSendMessage(cmd.name);
+      setInput('');
+      setSlashDismissed(false);
+      return;
+    }
+    setInput(cmd.name);
+    setSlashDismissed(true);
+    inputRef.current?.focus();
+  };
+
+  const handleInputChange = (nextVal: string) => {
+    setInput(nextVal);
+    setSlashDismissed(false);
+  };
+
+  const handleInputKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (!showSlashPopup) return;
+
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      setSlashActiveIdx((prev) => (prev + 1) % slashSuggestions.length);
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      setSlashActiveIdx((prev) => (prev - 1 + slashSuggestions.length) % slashSuggestions.length);
+    } else if (e.key === 'Tab') {
+      e.preventDefault();
+      const chosen = slashSuggestions[slashActiveIdx] ?? slashSuggestions[0];
+      if (chosen) applySlashSuggestion(chosen, false);
+    } else if (e.key === 'Enter') {
+      const chosen = slashSuggestions[slashActiveIdx] ?? slashSuggestions[0];
+      if (chosen) {
+        e.preventDefault();
+        applySlashSuggestion(chosen, true);
+      }
+    } else if (e.key === 'Escape') {
+      e.preventDefault();
+      setSlashDismissed(true);
+    }
+  };
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -46,11 +129,12 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
     if (!trimmed) return;
     onSendMessage(trimmed);
     setInput('');
+    setSlashDismissed(false);
   };
 
   const isStudyMode = state.workspaceMode === 'study';
-  const isLockedInChat = state.controlState === 'AGENT_CONVERSATION';
-  const inputDisabled = state.controlState === 'AI_THINKING';
+  const isAgentRunning = state.controlState === 'AGENT_RUNNING';
+  const inputDisabled = state.controlState === 'AI_THINKING' || isAgentRunning;
   const quickPrompts = isStudyMode ? STUDY_QUICK_PROMPTS : MATCH_QUICK_PROMPTS;
 
   return (
@@ -62,11 +146,11 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
             {isStudyMode && <span className="chat-mode-tag">临时白板对话</span>}
           </h2>
           <span className="chat-subtitle">
-            {isStudyMode
-              ? '白板教学对话为临时会话，不会污染挂起的实战存档'
-              : isLockedInChat
-                ? '对话中（左盘已锁定，可继续追问或选择回到棋盘）'
-                : '随时提问、请求概念演示，或直接落子对弈'}
+            {isAgentRunning
+              ? '教练正在思考与分析中（左盘暂时锁定，回复后自动解锁）'
+              : isStudyMode
+                ? '白板教学对话为临时会话，不会污染挂起的实战存档'
+                : '随时提问分析，或输入 /help 查看快捷命令（/next、/importsgf、/trial）'}
           </span>
         </div>
       </div>
@@ -115,7 +199,7 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
                   </div>
                 )}
 
-                {msg.choices && msg.choices.length > 0 && isLatest && isLockedInChat && (
+                {msg.choices && msg.choices.length > 0 && isLatest && !isAgentRunning && (
                   <div className="choice-list">
                     {msg.choices.map((c) => (
                       <button
@@ -131,6 +215,97 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
               </div>
             );
           })
+        )}
+
+        {pendingQ && !isAgentRunning && (
+          <div className="hitl-card" role="region" aria-label="等待你的确认">
+            <div className="hitl-card-header">
+              <span>🤝 需要你的确认</span>
+              {pendingQ.expectBoardInput === 'selection' && (
+                <button type="button" className="btn btn-xs" onClick={onOpenSelectionTool}>
+                  在左盘微调选区
+                </button>
+              )}
+            </div>
+            {pendingQ.options.length > 0 && (
+              <div className="hitl-options">
+                {pendingQ.options.map((opt) => {
+                  const selected = multiSelectedIds.includes(opt.id);
+                  return (
+                    <button
+                      key={opt.id}
+                      type="button"
+                      className={`hitl-option-btn ${selected ? 'selected' : ''}`}
+                      onClick={() => {
+                        if (pendingQ.multiSelect) {
+                          setMultiSelectedIds((prev) =>
+                            prev.includes(opt.id)
+                              ? prev.filter((id) => id !== opt.id)
+                              : [...prev, opt.id]
+                          );
+                        } else {
+                          onRespondHumanQuestion({
+                            questionId: pendingQ.questionId,
+                            selectedOptionIds: [opt.id],
+                            includeBoardSelection: pendingQ.expectBoardInput === 'selection'
+                          });
+                        }
+                      }}
+                    >
+                      <strong>{opt.label}</strong>
+                      {opt.description && <small>{opt.description}</small>}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+            <div className="hitl-actions">
+              {pendingQ.multiSelect && pendingQ.options.length > 0 && (
+                <button
+                  type="button"
+                  className="btn btn-primary btn-xs"
+                  disabled={multiSelectedIds.length === 0}
+                  onClick={() =>
+                    onRespondHumanQuestion({
+                      questionId: pendingQ.questionId,
+                      selectedOptionIds: multiSelectedIds,
+                      includeBoardSelection: pendingQ.expectBoardInput === 'selection'
+                    })
+                  }
+                >
+                  确认所选项 ({multiSelectedIds.length})
+                </button>
+              )}
+              {pendingQ.expectBoardInput === 'selection' && (
+                <button
+                  type="button"
+                  className="btn btn-primary btn-xs"
+                  onClick={() =>
+                    onRespondHumanQuestion({
+                      questionId: pendingQ.questionId,
+                      selectedOptionIds: multiSelectedIds.length > 0 ? multiSelectedIds : undefined,
+                      includeBoardSelection: true
+                    })
+                  }
+                >
+                  提交当前选区
+                </button>
+              )}
+              <button
+                type="button"
+                className="btn btn-xs"
+                onClick={() =>
+                  onRespondHumanQuestion({
+                    questionId: pendingQ.questionId,
+                    cancel: true
+                  })
+                }
+              >
+                取消协商
+              </button>
+              <span className="hitl-hint">也可直接在下方输入框打字回复</span>
+            </div>
+          </div>
         )}
 
         {toolStatus && (
@@ -153,26 +328,58 @@ export const ChatPanel: React.FC<ChatPanelProps> = ({
         ))}
       </div>
 
-      <form className="chat-input-bar" onSubmit={handleSubmit}>
-        <input
-          type="text"
-          value={input}
-          onChange={(e) => setInput(e.target.value)}
-          placeholder={
-            inputDisabled
-              ? 'AI 正在思考落子...'
-              : '向 AI 教练提问，或继续追问...'
-          }
-          disabled={inputDisabled}
-        />
-        <button
-          type="submit"
-          className="btn btn-primary"
-          disabled={!input.trim() || inputDisabled}
-        >
-          发送
-        </button>
-      </form>
+      <div className="chat-input-wrap">
+        {showSlashPopup && !inputDisabled && (
+          <div className="slash-autocomplete" role="listbox" aria-label="快捷斜杠命令联想">
+            <div className="slash-autocomplete-header">
+              <span>快捷命令（直接执行，不经过大模型）</span>
+              <span className="slash-autocomplete-hint">↑↓ 选择 · Tab 补全 · Enter 执行 · Esc 关闭</span>
+            </div>
+            {slashSuggestions.map((cmd, idx) => (
+              <button
+                key={cmd.name}
+                type="button"
+                role="option"
+                aria-selected={idx === slashActiveIdx}
+                className={`slash-autocomplete-item ${idx === slashActiveIdx ? 'active' : ''}`}
+                onMouseEnter={() => setSlashActiveIdx(idx)}
+                onMouseDown={(e) => {
+                  e.preventDefault();
+                  applySlashSuggestion(cmd, true);
+                }}
+              >
+                <span className="slash-cmd-usage">{cmd.usage}</span>
+                <span className="slash-cmd-desc">{cmd.description}</span>
+              </button>
+            ))}
+          </div>
+        )}
+
+        <form className="chat-input-bar" onSubmit={handleSubmit}>
+          <input
+            ref={inputRef}
+            type="text"
+            value={input}
+            onChange={(e) => handleInputChange(e.target.value)}
+            onKeyDown={handleInputKeyDown}
+            placeholder={
+              state.controlState === 'AI_THINKING'
+                ? 'AI 正在思考落子...'
+                : isAgentRunning
+                  ? '教练正在思考中...'
+                  : '向 AI 教练提问，或输入 / 调出快捷命令...'
+            }
+            disabled={inputDisabled}
+          />
+          <button
+            type="submit"
+            className="btn btn-primary"
+            disabled={!input.trim() || inputDisabled}
+          >
+            发送
+          </button>
+        </form>
+      </div>
     </aside>
   );
 };

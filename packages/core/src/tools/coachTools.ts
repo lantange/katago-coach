@@ -5,12 +5,8 @@ import {
   BoardAnnotationSchema,
   BoardSizeSchema,
   CoordStringSchema,
-  getOpponentProfileLabel,
   InitialStoneSchema,
-  LocalRegionSchema,
   MoveCoordSchema,
-  OPPONENT_PROFILE_OPTIONS,
-  OpponentProfileSchema,
   PatternCategorySchema,
   PatternRegionTypeSchema,
   StoneColorSchema
@@ -20,10 +16,6 @@ import {
   toPositionEvalSummary
 } from '../analyzer/featureExtractor.js';
 import { analyzePvSequence } from '../analyzer/pvAnalyzer.js';
-import {
-  inferLocalRegion,
-  type NamedBoardArea
-} from '../analyzer/localRegion.js';
 import { gtpToPoint } from '../game/coords.js';
 import {
   boardToHash,
@@ -32,9 +24,12 @@ import {
   opponentOf,
   tryApplyMove
 } from '../game/rules.js';
-import { buildPositionAnalysisEntry, SessionError } from '../game/sessionManager.js';
+import { buildPositionAnalysisEntry } from '../game/sessionManager.js';
 import { buildBidirectionalAllowMoves } from '../katago/types.js';
 import { parseSgf } from '../sgf/parser.js';
+import { detectHasBranches } from '../sgf/replay.js';
+import type { SgfNode } from '../sgf/types.js';
+import { createInspectBoardTool } from './inspectBoard.js';
 import { ToolRegistry } from './registry.js';
 
 function getInitialKataGoFields(session: {
@@ -52,14 +47,106 @@ function getInitialKataGoFields(session: {
   };
 }
 
+function summarizeSgfTreeForRead(root: SgfNode): {
+  totalMainlineSteps: number;
+  hasBranches: boolean;
+  mainlinePreview: Array<{ step: number; player: 'B' | 'W'; coord: string; comment?: string }>;
+  branchPoints: Array<{
+    atStep: number;
+    options: Array<{ index: number; player?: 'B' | 'W'; coord?: string; comment?: string }>;
+  }>;
+} {
+  const mainlinePreview: Array<{
+    step: number;
+    player: 'B' | 'W';
+    coord: string;
+    comment?: string;
+  }> = [];
+  const branchPoints: Array<{
+    atStep: number;
+    options: Array<{ index: number; player?: 'B' | 'W'; coord?: string; comment?: string }>;
+  }> = [];
+
+  let cursor = root;
+  let step = 0;
+  while (cursor.children.length > 0) {
+    if (cursor.children.length > 1 && branchPoints.length < 10) {
+      branchPoints.push({
+        atStep: step,
+        options: cursor.children.slice(0, 6).map((child, idx) => ({
+          index: idx,
+          player: child.move?.player,
+          coord: child.move?.coord,
+          comment: child.comment
+        }))
+      });
+    }
+    cursor = cursor.children[0];
+    step += 1;
+    if (cursor.move && mainlinePreview.length < 30) {
+      mainlinePreview.push({
+        step,
+        player: cursor.move.player,
+        coord: cursor.move.coord,
+        ...(cursor.comment ? { comment: cursor.comment } : {})
+      });
+    }
+  }
+
+  return {
+    totalMainlineSteps: step,
+    hasBranches: detectHasBranches(root),
+    mainlinePreview,
+    branchPoints
+  };
+}
+
+const EditWhiteboardPatchSchema = z
+  .object({
+    operation: z.literal('patch'),
+    addStones: z.array(InitialStoneSchema).max(60).optional(),
+    removeCoords: z.array(CoordStringSchema).max(60).optional(),
+    nextPlayer: StoneColorSchema.optional(),
+    annotations: z.array(BoardAnnotationSchema).max(12).optional()
+  })
+  .strict();
+
+const EditWhiteboardLoadPatternSchema = z
+  .object({
+    operation: z.literal('load_pattern'),
+    patternId: z.string().min(1),
+    includeMoves: z.boolean().optional()
+  })
+  .strict();
+
+const EditWhiteboardSetupSchema = z
+  .object({
+    operation: z.literal('setup'),
+    boardSize: BoardSizeSchema.optional(),
+    initialStones: z.array(InitialStoneSchema).max(200),
+    initialPlayer: StoneColorSchema.optional(),
+    komi: z.number().optional(),
+    annotations: z.array(BoardAnnotationSchema).max(12).optional()
+  })
+  .strict();
+
+const EditWhiteboardSchema = z.discriminatedUnion('operation', [
+  EditWhiteboardPatchSchema,
+  EditWhiteboardLoadPatternSchema,
+  EditWhiteboardSetupSchema
+]);
+
 export function createCoachToolRegistry(): ToolRegistry {
   const registry = new ToolRegistry();
 
-  // 1. evaluate_position
+  // 1. inspect_board (Stage 1: On-demand deterministic Go AST + Benson + region topology + move tactics)
+  registry.register(createInspectBoardTool());
+
+  // 2. evaluate_position (KataGo single-position analysis with cache; upgraded to sandbox katago_analyze in Stage 3)
   registry.register({
     name: 'evaluate_position',
     description:
-      '调用 KataGo（带同盘面缓存与代走快照复用）评估当前盘面，返回黑棋视角胜率、目差、Top 3 推荐着法与 PV 战术解码剧本（含逐手提子/打吃/气数/脱先与局部 ASCII 切片）、一选 vs 备选的领地/死活归因差值（moveOwnershipDiffs）、九宫格领地与判死孤棋摘要（不会改变热力图开关）。',
+      '调用 KataGo（带同盘面缓存）评估当前盘面，返回黑棋视角胜率、目差、Top 3 推荐着法与 PV 战术解码剧本（含逐手提子/打吃/气数/脱先与局部 ASCII 切片）、一选 vs 备选的领地/死活归因差值（moveOwnershipDiffs）、九宫格领地与判死孤棋摘要。',
     parameters: {
       type: Type.OBJECT,
       properties: {
@@ -73,7 +160,6 @@ export function createCoachToolRegistry(): ToolRegistry {
       const snap = session.getSnapshot();
       const requestedVisits = args.maxVisits ?? 200;
 
-      // Local liberty info around last move if non-pass
       let lastMoveLiberties: number | undefined;
       if (snap.lastMove && snap.lastMove.coord !== 'pass') {
         const pt = gtpToPoint(snap.lastMove.coord, snap.boardSize);
@@ -82,50 +168,12 @@ export function createCoachToolRegistry(): ToolRegistry {
         }
       }
 
-      // Fast-path 1: Reuse turn-T snapshot when user just asked "为什么要下这里？" right after assisted Top-1 move
-      const assistedCtx = session.getAssistedMoveContext();
-      if (
-        snap.workspaceMode === 'match' &&
-        assistedCtx &&
-        assistedCtx.wasTopMove &&
-        snap.turn === assistedCtx.turnBefore + 1 &&
-        snap.lastMove?.coord.toUpperCase() === assistedCtx.playedCoord.toUpperCase()
-      ) {
-        const before = assistedCtx.beforeAnalysis;
-        const top1Pv = before.summary.topMoves[0]?.pv ?? [];
-        const continuationPvAfterAssistedMove =
-          top1Pv.length > 1 && top1Pv[0].toUpperCase() === assistedCtx.playedCoord.toUpperCase()
-            ? top1Pv.slice(1)
-            : [];
-        return {
-          ok: true,
-          data: {
-            fromCache: true,
-            reusedAssistedTopMoveSnapshot: true,
-            turn: snap.turn,
-            nextPlayer: snap.nextPlayer,
-            lastMove: snap.lastMove
-              ? { player: snap.lastMove.player, coord: snap.lastMove.coord }
-              : null,
-            lastMoveLiberties,
-            lastMoveScoreDelta: 0,
-            cachedPrevTurnTopMoves: before.summary.topMoves,
-            continuationPvAfterAssistedMove,
-            evaluation: before.summary,
-            ownershipReport: before.ownershipReport,
-            moveOwnershipDiffs: before.moveOwnershipDiffs,
-            topPvAnalyses: before.topPvAnalyses
-          }
-        };
-      }
-
       const useHumanContext =
         snap.workspaceMode === 'match' &&
         snap.opponentProfile !== 'superhuman' &&
         snap.hasHumanModel;
       const profileKey = useHumanContext ? snap.opponentProfile : '';
 
-      // Fast-path 2: Same-position boardHash cache hit
       let entry = session.getCachedPositionAnalysis({
         minVisits: requestedVisits,
         profile: profileKey
@@ -185,6 +233,7 @@ export function createCoachToolRegistry(): ToolRegistry {
       return {
         ok: true,
         data: {
+          level: 'HEURISTIC',
           fromCache,
           turn: snap.turn,
           nextPlayer: snap.nextPlayer,
@@ -201,11 +250,11 @@ export function createCoachToolRegistry(): ToolRegistry {
     }
   });
 
-  // 2. simulate_line
+  // 3. simulate_line (Hypothetical line rollout via KataGo; merged into sandbox katago_analyze in Stage 3)
   registry.register({
     name: 'simulate_line',
     description:
-      '推演学生提出的假设着法序列（例如“如果我下在 D4 会怎样？”），严格校验合法性并调用 KataGo 返回目差对比与后续 PV。',
+      '在后台沙盒推演假设着法序列（例如“如果我下在 D4 会怎样？”），严格校验合法性并调用 KataGo 返回目差对比与反击 PV，不改动前台棋盘。',
     parameters: {
       type: Type.OBJECT,
       properties: {
@@ -291,6 +340,7 @@ export function createCoachToolRegistry(): ToolRegistry {
       return {
         ok: true,
         data: {
+          level: 'HEURISTIC',
           simulatedMoves: simTuples,
           scoreDeltaForMover: scoreDeltaForFirstMover,
           afterEvaluation: afterSummary,
@@ -300,161 +350,11 @@ export function createCoachToolRegistry(): ToolRegistry {
     }
   });
 
-  // 3. infer_local_region
-  registry.register({
-    name: 'infer_local_region',
-    description:
-      '根据方位（top_left/top_right/bottom_left/bottom_right/center）或锚点坐标自动推导局部试炼矩形框。',
-    parameters: {
-      type: Type.OBJECT,
-      properties: {
-        area: {
-          type: Type.STRING,
-          enum: ['top_left', 'top_right', 'bottom_left', 'bottom_right', 'center'],
-          description: '棋盘方位名称'
-        },
-        anchorCoord: {
-          type: Type.STRING,
-          description: '中心锚点坐标（如 R14），不传则默认围绕最后一手'
-        },
-        padding: {
-          type: Type.INTEGER,
-          description: '外扩路数，默认 2'
-        }
-      }
-    },
-    schema: z.object({
-      area: z.enum(['top_left', 'top_right', 'bottom_left', 'bottom_right', 'center']).optional(),
-      anchorCoord: CoordStringSchema.optional(),
-      padding: z.number().int().min(1).max(5).optional()
-    }),
-    execute: async (args, { session }) => {
-      const snap = session.getSnapshot();
-      const lastNonPass = [...session.getMovesHistory()]
-        .reverse()
-        .find((m) => m.coord !== 'pass');
-      const region = inferLocalRegion(snap.boardSize, snap.board, {
-        area: args.area as NamedBoardArea | undefined,
-        anchorCoord: args.anchorCoord ?? lastNonPass?.coord,
-        padding: args.padding
-      });
-      return {
-        ok: true,
-        data: { region, boardSize: snap.boardSize }
-      };
-    }
-  });
-
-  // 4. play_move_for_user
-  registry.register({
-    name: 'play_move_for_user',
-    description:
-      '替学生在当前主线落一步棋（若不指定坐标则自动用 KataGo 选最优手），缓存该手前后的分析快照，并保持左盘锁定以便学生追问原因。',
-    parameters: {
-      type: Type.OBJECT,
-      properties: {
-        coord: {
-          type: Type.STRING,
-          description: '可选指定坐标；不传则自动使用 KataGo 最优手'
-        }
-      }
-    },
-    schema: z.object({
-      coord: CoordStringSchema.optional()
-    }),
-    execute: async (args, { session, katagoEngine, collector }) => {
-      const snap = session.getSnapshot();
-      const useHumanContext =
-        snap.workspaceMode === 'match' &&
-        snap.opponentProfile !== 'superhuman' &&
-        snap.hasHumanModel;
-      const profileKey = useHumanContext ? snap.opponentProfile : '';
-
-      let beforeAnalysis = session.getCachedPositionAnalysis({
-        minVisits: 200,
-        profile: profileKey
-      });
-
-      if (!beforeAnalysis) {
-        const moves = session
-          .getMovesHistory()
-          .map((m) => [m.player, m.coord] as ['B' | 'W', string]);
-        const initFields = getInitialKataGoFields(session);
-        const evalRes = await katagoEngine.analyze({
-          id: `assist_${snap.gameId}_t${snap.turn}_${Date.now()}`,
-          boardXSize: snap.boardSize,
-          boardYSize: snap.boardSize,
-          rules: 'chinese',
-          komi: snap.komi,
-          ...initFields,
-          moves,
-          maxVisits: 200,
-          includePolicy: useHumanContext ? true : undefined,
-          includeOwnership: true,
-          includeMovesOwnership: true,
-          overrideSettings: useHumanContext ? { humanSLProfile: snap.opponentProfile } : undefined
-        });
-
-        beforeAnalysis = buildPositionAnalysisEntry({
-          board: snap.board,
-          boardHash: session.getActiveBoardHash(),
-          nextPlayer: snap.nextPlayer,
-          prevBoardHashBeforeOpponent: session.getPrevBoardHashBeforeOpponent(),
-          lastMoveCoord: snap.lastMove?.coord ?? null,
-          maxVisits: 200,
-          katagoResult: evalRes
-        });
-        session.cachePositionAnalysis(beforeAnalysis, { profile: profileKey });
-      }
-
-      session.cacheTurnEvaluation(snap.turn, beforeAnalysis.summary);
-
-      const top1Move = beforeAnalysis.summary.topMoves.find(
-        (m) => m.move.toLowerCase() !== 'pass'
-      )?.move;
-      const chosen = args.coord?.toUpperCase() ?? top1Move?.toUpperCase();
-
-      if (!chosen) {
-        return {
-          ok: false,
-          errorCode: 'ILLEGAL_MOVE',
-          errorMessage: '当前盘面没有可推荐的落子点'
-        };
-      }
-
-      const wasTopMove = top1Move !== undefined && chosen === top1Move.toUpperCase();
-      const afterSnap = session.assistPlayMoveForUser(chosen);
-      session.setAssistedMoveContext({
-        turnBefore: snap.turn,
-        playedCoord: chosen,
-        wasTopMove,
-        beforeAnalysis
-      });
-
-      // Attach standard choices for Scenario 1
-      collector.choices = [
-        { id: 'ask_why_move', label: '为什么要下这里？', action: 'continue_chat' },
-        { id: 'undo_assisted', label: '不满意，撤回这一步', action: 'undo_assisted_move' },
-        { id: 'let_ai_continue', label: '明白了，让对手继续', action: 'let_ai_respond' }
-      ];
-
-      return {
-        ok: true,
-        data: {
-          playedCoord: chosen,
-          turn: afterSnap.turn,
-          topMovesBefore: beforeAnalysis.summary.topMoves,
-          moveOwnershipDiffs: beforeAnalysis.moveOwnershipDiffs
-        }
-      };
-    }
-  });
-
-  // 5. demonstrate_variation
+  // 4. demonstrate_variation (Dynamic variation / proof tree card — read-only on main board)
   registry.register({
     name: 'demonstrate_variation',
     description:
-      '将 KataGo 返回的合法变化图（PV）推送为右侧可点击变化图卡片，学生在左侧棋盘只读步进观看。严禁编造非法坐标。',
+      '将合法变化图（PV 或证明分支）推送为右侧可点击变化图卡片，学生在左侧棋盘只读步进观看，绝不修改主棋谱。严禁编造非法坐标。',
     parameters: {
       type: Type.OBJECT,
       properties: {
@@ -497,7 +397,6 @@ export function createCoachToolRegistry(): ToolRegistry {
         player = opponentOf(player);
       }
 
-      // Attach deterministic per-step tactical captions for left-board stepper
       const pvDecoded = analyzePvSequence(snap.board, snap.nextPlayer, args.moves, {
         prevBoardHashBeforeOpponent: session.getPrevBoardHashBeforeOpponent(),
         anchorCoord: snap.lastMove?.coord ?? null,
@@ -530,13 +429,18 @@ export function createCoachToolRegistry(): ToolRegistry {
     }
   });
 
-  // 6. annotate_board
+  // 5. board_overlay (Stage 2: Unified static visual overlay & HITL proposal layer — never mutates main board)
   registry.register({
-    name: 'annotate_board',
-    description: '在左侧棋盘指定坐标上绘制圆圈或文字标注（例如红圈标失误、绿圈标正解）。',
+    name: 'board_overlay',
+    description:
+      '在左侧棋盘渲染临时视觉叠加层（绝不修改用户主棋谱）：支持绘制圆圈/三角/方块/文字标注（annotations）、高亮空点集（highlightedPoints）、高亮目标棋块（highlightedGroupCoords）、绘制半透明虚线拟补子（ghostStones，如提议在 D10 补白子），或设 clear=true 清除叠加层。适合讲解标点与在 ask_human 前先给用户看直观提议。',
     parameters: {
       type: Type.OBJECT,
       properties: {
+        clear: {
+          type: Type.BOOLEAN,
+          description: '设为 true 清空当前左盘临时叠加层'
+        },
         annotations: {
           type: Type.ARRAY,
           items: {
@@ -549,340 +453,18 @@ export function createCoachToolRegistry(): ToolRegistry {
             },
             required: ['coord', 'kind']
           }
-        }
-      },
-      required: ['annotations']
-    },
-    schema: z.object({
-      annotations: z.array(BoardAnnotationSchema).max(12)
-    }),
-    execute: async (args, { session }) => {
-      const snap = session.getSnapshot();
-      for (const ann of args.annotations) {
-        if (!gtpToPoint(ann.coord, snap.boardSize)) {
-          return {
-            ok: false,
-            errorCode: 'ILLEGAL_MOVE',
-            errorMessage: `标注坐标 ${ann.coord} 超出 ${snap.boardSize}×${snap.boardSize} 棋盘范围`
-          };
-        }
-      }
-      session.setAnnotations(
-        args.annotations.map((a) => ({ ...a, color: a.color ?? 'green' }))
-      );
-      return { ok: true, data: { count: args.annotations.length } };
-    }
-  });
-
-  // 7. manage_local_trial
-  registry.register({
-    name: 'manage_local_trial',
-    description:
-      '管理局部试炼场：preview（在棋盘预览范围并询问确认）、request_user_select（开放鼠标拉框）、start（正式开始局部厮杀并解锁框内棋盘）、exit（退出试炼无损回实战主线）。',
-    parameters: {
-      type: Type.OBJECT,
-      properties: {
-        action: {
-          type: Type.STRING,
-          enum: ['preview', 'request_user_select', 'start', 'exit']
         },
-        region: {
-          type: Type.OBJECT,
-          properties: {
-            minRow: { type: Type.INTEGER },
-            maxRow: { type: Type.INTEGER },
-            minCol: { type: Type.INTEGER },
-            maxCol: { type: Type.INTEGER }
-          }
-        }
-      },
-      required: ['action']
-    },
-    schema: z.object({
-      action: z.enum(['preview', 'request_user_select', 'start', 'exit']),
-      region: LocalRegionSchema.optional()
-    }),
-    execute: async (args, { session, collector }) => {
-      if (args.action === 'preview') {
-        const snap = session.getSnapshot();
-        const region =
-          args.region ??
-          inferLocalRegion(snap.boardSize, snap.board, {
-            anchorCoord: snap.lastMove?.coord !== 'pass' ? snap.lastMove?.coord : undefined
-          });
-        session.setPreviewLocalRegion(region);
-        collector.choices = [
-          {
-            id: 'start_local_trial_now',
-            label: '范围合适，开始局部厮杀',
-            action: 'start_local_trial',
-            payload: { region }
-          },
-          {
-            id: 'manual_select_region',
-            label: '让我在棋盘上重新框选',
-            action: 'select_region'
-          },
-          {
-            id: 'cancel_local_trial',
-            label: '算了，回到实战',
-            action: 'release_control'
-          }
-        ];
-        return { ok: true, data: { status: 'previewing', region } };
-      }
-
-      if (args.action === 'request_user_select') {
-        session.enterRegionSelecting();
-        return { ok: true, data: { status: 'waiting_for_user_drag_region' } };
-      }
-
-      if (args.action === 'start') {
-        const snap = session.enterLocalTrial(args.region);
-        return {
-          ok: true,
-          data: { status: 'started', localRegion: snap.localRegion, baseTurn: snap.localTrialBaseTurn }
-        };
-      }
-
-      const restored = session.exitLocalTrial();
-      return { ok: true, data: { status: 'exited', turn: restored.turn } };
-    }
-  });
-
-  // 8. game_session_action
-  registry.register({
-    name: 'game_session_action',
-    description:
-      '统一执行对局级操作：undo（悔棋两手）、save（保存当前棋局与对话）、list_games（列出本地存档）、load_game（打开存档）、new_game（新开对局，若有未保存改动会返回 NEEDS_SAVE_CONFIRMATION 提示确认）、set_opponent_profile（盘中随时动态切换 AI 对手级别，如 superhuman / rank_15k / rank_5k / rank_3d / proyear_2020）。',
-    parameters: {
-      type: Type.OBJECT,
-      properties: {
-        action: {
-          type: Type.STRING,
-          enum: ['undo', 'save', 'list_games', 'load_game', 'new_game', 'set_opponent_profile']
+        highlightedPoints: {
+          type: Type.ARRAY,
+          items: { type: Type.STRING },
+          description: '需要高亮展示的空点或交叉点坐标列表（如建议的局部允许落点或漏风口）'
         },
-        boardSize: { type: Type.INTEGER, description: '棋盘路数，仅支持 9、13 或 19' },
-        userColor: { type: Type.STRING, enum: ['B', 'W'] },
-        opponentProfile: {
-          type: Type.STRING,
-          enum: OPPONENT_PROFILE_OPTIONS.map((o) => o.value),
-          description: '对手级别（superhuman 超人类，或 rank_20k..rank_9d / proyear_2020 人类段位）'
+        highlightedGroupCoords: {
+          type: Type.ARRAY,
+          items: { type: Type.STRING },
+          description: '需要高亮圈出的目标棋块或外围棋块坐标列表'
         },
-        gameId: { type: Type.STRING },
-        forceDiscardUnsaved: { type: Type.BOOLEAN }
-      },
-      required: ['action']
-    },
-    schema: z.object({
-      action: z.enum(['undo', 'save', 'list_games', 'load_game', 'new_game', 'set_opponent_profile']),
-      boardSize: BoardSizeSchema.optional(),
-      userColor: StoneColorSchema.optional(),
-      opponentProfile: OpponentProfileSchema.optional(),
-      gameId: z.string().optional(),
-      forceDiscardUnsaved: z.boolean().optional()
-    }),
-    execute: async (args, { session, collector }) => {
-      if (args.action === 'save') {
-        const saved = await session.saveGame();
-        return { ok: true, data: { savedGameId: saved.meta.gameId, updatedAt: saved.meta.updatedAt } };
-      }
-
-      if (args.action === 'list_games') {
-        const games = await session.listSavedGames();
-        return { ok: true, data: { games } };
-      }
-
-      if (args.action === 'undo') {
-        // Temporarily check if undo is valid by checking moves history & user turn
-        const snap = session.getSnapshot();
-        if (snap.nextPlayer !== snap.userColor) {
-          // If teacher just assisted a move, undo that single assisted move
-          const after = await session.releaseBoardControl({ onPendingAiTurn: 'undo_assisted_move' });
-          return { ok: true, data: { turn: after.turn, note: '已撤回刚才老师代走的这手棋' } };
-        }
-        // Release to perform validated undo cleanly
-        await session.releaseBoardControl();
-        const afterUndo = session.userUndo();
-        return { ok: true, data: { turn: afterUndo.turn } };
-      }
-
-      if (args.action === 'set_opponent_profile') {
-        if (!args.opponentProfile) {
-          return { ok: false, errorCode: 'INVALID_ARGS', errorMessage: '缺少 opponentProfile' };
-        }
-        const next = session.setOpponentProfile(args.opponentProfile);
-        return {
-          ok: true,
-          data: {
-            opponentProfile: next.opponentProfile,
-            label: getOpponentProfileLabel(next.opponentProfile),
-            note: '已动态切换对手级别，从对手下一手开始生效'
-          }
-        };
-      }
-
-      if (args.action === 'new_game') {
-        const snap = session.getSnapshot();
-        const boardSize = args.boardSize ?? snap.boardSize;
-        const userColor = args.userColor ?? snap.userColor;
-        const opponentProfile = args.opponentProfile ?? snap.opponentProfile;
-        try {
-          const next = await session.newGame({
-            boardSize,
-            userColor,
-            opponentProfile,
-            forceDiscardUnsaved: args.forceDiscardUnsaved ?? false
-          });
-          return {
-            ok: true,
-            data: {
-              status: 'started_new_game',
-              gameId: next.gameId,
-              boardSize,
-              userColor,
-              opponentProfile: next.opponentProfile
-            }
-          };
-        } catch (err) {
-          if (err instanceof SessionError && err.code === 'UNSAVED_CHANGES') {
-            collector.choices = [
-              {
-                id: 'save_and_new',
-                label: '保存当前棋局并开新局',
-                action: 'save_and_new_game',
-                payload: { boardSize, userColor }
-              },
-              {
-                id: 'discard_and_new',
-                label: '不保存，直接开新局',
-                action: 'discard_and_new_game',
-                payload: { boardSize, userColor }
-              },
-              {
-                id: 'cancel_new',
-                label: '取消，继续下这盘',
-                action: 'release_control'
-              }
-            ];
-            return {
-              ok: false,
-              errorCode: 'NEEDS_SAVE_CONFIRMATION',
-              errorMessage: '当前对局有未保存改动，请向用户确认是否先保存再开新局。'
-            };
-          }
-          throw err;
-        }
-      }
-
-      if (args.action === 'load_game') {
-        if (!args.gameId) {
-          return { ok: false, errorCode: 'INVALID_ARGS', errorMessage: '缺少 gameId' };
-        }
-        const loaded = await session.loadGame(args.gameId, args.forceDiscardUnsaved ?? false);
-        return { ok: true, data: { status: 'loaded', gameId: loaded.gameId, turn: loaded.turn } };
-      }
-
-      return { ok: false, errorCode: 'INVALID_ARGS', errorMessage: '未知操作' };
-    }
-  });
-
-  // 9. release_board_control
-  registry.register({
-    name: 'release_board_control',
-    description:
-      '结束本次教学对话并将操作控制权交还给左侧棋盘。若刚替用户落子导致轮到对手，必须指定 onPendingAiTurn（let_ai_play 或 undo_assisted_move）。',
-    parameters: {
-      type: Type.OBJECT,
-      properties: {
-        onPendingAiTurn: {
-          type: Type.STRING,
-          enum: ['let_ai_play', 'undo_assisted_move']
-        }
-      }
-    },
-    schema: z.object({
-      onPendingAiTurn: z.enum(['let_ai_play', 'undo_assisted_move']).optional()
-    }),
-    execute: async (args, { session }) => {
-      const snap = await session.releaseBoardControl({
-        onPendingAiTurn: args.onPendingAiTurn
-      });
-      return {
-        ok: true,
-        data: { controlState: snap.controlState, turn: snap.turn, canPlayMove: snap.permissions.canPlayMove }
-      };
-    }
-  });
-
-  // 10. switch_workspace_mode (M2.1: Scheme B suspend/restore)
-  registry.register({
-    name: 'switch_workspace_mode',
-    description:
-      '切换左侧棋盘工作模式：enter_study（挂起当前实战并进入临时摆棋白板，可选复制当前实战局面到白板研究）或 return_to_match（丢弃临时白板，无损返回后台挂起的实战对局）。',
-    parameters: {
-      type: Type.OBJECT,
-      properties: {
-        action: {
-          type: Type.STRING,
-          enum: ['enter_study', 'return_to_match']
-        },
-        copyFromMatch: {
-          type: Type.BOOLEAN,
-          description: '进入白板时是否将当前实战盘面复制过去自由研究'
-        },
-        boardSize: {
-          type: Type.INTEGER,
-          description: '新白板棋盘路数（9、13 或 19），copyFromMatch=true 时忽略'
-        }
-      },
-      required: ['action']
-    },
-    schema: z.object({
-      action: z.enum(['enter_study', 'return_to_match']),
-      copyFromMatch: z.boolean().optional(),
-      boardSize: BoardSizeSchema.optional()
-    }),
-    execute: async (args, { session }) => {
-      if (args.action === 'return_to_match') {
-        const snap = session.returnToMatch();
-        return {
-          ok: true,
-          data: {
-            workspaceMode: snap.workspaceMode,
-            turn: snap.turn,
-            boardSize: snap.boardSize,
-            note: '已丢弃临时白板，无损返回原实战对局'
-          }
-        };
-      }
-      const snap = session.enterStudyMode({
-        copyFromMatch: args.copyFromMatch,
-        boardSize: args.boardSize,
-        fromAgent: true
-      });
-      return {
-        ok: true,
-        data: {
-          workspaceMode: snap.workspaceMode,
-          boardSize: snap.boardSize,
-          initialStoneCount: snap.initialStones.length,
-          suspendedMatch: snap.suspendedMatch
-        }
-      };
-    }
-  });
-
-  // 11. setup_board_position (M2.1: Whiteboard arbitrary setup with deterministic validation)
-  registry.register({
-    name: 'setup_board_position',
-    description:
-      '在临时摆棋白板上摆出指定的静态棋子局面（自动挂起原实战并校验坐标合法性与无 0 气死子）。适合按用户明确给出的坐标摆棋演示。',
-    parameters: {
-      type: Type.OBJECT,
-      properties: {
-        boardSize: { type: Type.INTEGER, description: '棋盘路数（9、13 或 19）' },
-        initialStones: {
+        ghostStones: {
           type: Type.ARRAY,
           items: {
             type: Type.OBJECT,
@@ -892,138 +474,118 @@ export function createCoachToolRegistry(): ToolRegistry {
             },
             required: ['player', 'coord']
           },
-          description: '要摆在白板上的黑白子坐标列表'
+          description: '半透明虚线拟补子列表（不改主盘，用于向用户直观展示补子提议）'
         },
-        initialPlayer: { type: Type.STRING, enum: ['B', 'W'], description: '接下来轮到哪方走，默认 B' },
-        komi: { type: Type.NUMBER, description: '贴目，残局/局部演示可设 0，默认 7.5' },
-        annotations: {
-          type: Type.ARRAY,
-          items: {
-            type: Type.OBJECT,
-            properties: {
-              coord: { type: Type.STRING },
-              kind: { type: Type.STRING, enum: ['circle', 'triangle', 'square', 'label'] },
-              color: { type: Type.STRING, enum: ['red', 'green', 'blue', 'amber'] },
-              text: { type: Type.STRING }
-            },
-            required: ['coord', 'kind']
-          }
+        caption: {
+          type: Type.STRING,
+          description: '叠加层简短说明（显示在左盘顶部）'
         }
-      },
-      required: ['initialStones']
+      }
     },
     schema: z.object({
-      boardSize: BoardSizeSchema.optional(),
-      initialStones: z.array(InitialStoneSchema).max(200),
-      initialPlayer: StoneColorSchema.optional(),
-      komi: z.number().optional(),
-      annotations: z.array(BoardAnnotationSchema).max(12).optional()
+      clear: z.boolean().optional(),
+      annotations: z.array(BoardAnnotationSchema).max(20).optional(),
+      highlightedPoints: z.array(CoordStringSchema).max(120).optional(),
+      highlightedGroupCoords: z.array(CoordStringSchema).max(120).optional(),
+      ghostStones: z.array(InitialStoneSchema).max(24).optional(),
+      caption: z.string().max(160).optional()
     }),
     execute: async (args, { session }) => {
-      const snap = session.studySetupPosition({
-        boardSize: args.boardSize,
-        initialStones: args.initialStones,
-        initialPlayer: args.initialPlayer ?? 'B',
-        komi: args.komi ?? 7.5,
-        annotations: args.annotations?.map((a) => ({ ...a, color: a.color ?? 'green' })),
-        subMode: 'explore',
-        fromAgent: true
+      if (args.clear) {
+        session.clearBoardOverlay();
+        return { ok: true, data: { cleared: true } };
+      }
+      const snap = session.getSnapshot();
+      const boardSize = snap.boardSize;
+
+      const checkCoord = (coord: string): string | null => {
+        const upper = coord.toUpperCase();
+        return gtpToPoint(upper, boardSize) ? upper : null;
+      };
+
+      const annotations = [];
+      for (const ann of args.annotations ?? []) {
+        const upper = checkCoord(ann.coord);
+        if (!upper) {
+          return {
+            ok: false,
+            errorCode: 'ILLEGAL_MOVE',
+            errorMessage: `标注坐标 ${ann.coord} 超出 ${boardSize}×${boardSize} 棋盘范围`
+          };
+        }
+        annotations.push({ ...ann, coord: upper, color: ann.color ?? 'green' });
+      }
+
+      const highlightedPoints: string[] = [];
+      for (const c of args.highlightedPoints ?? []) {
+        const upper = checkCoord(c);
+        if (!upper) {
+          return {
+            ok: false,
+            errorCode: 'ILLEGAL_MOVE',
+            errorMessage: `高亮空点坐标 ${c} 超出 ${boardSize}×${boardSize} 棋盘范围`
+          };
+        }
+        highlightedPoints.push(upper);
+      }
+
+      const highlightedGroupCoords: string[] = [];
+      for (const c of args.highlightedGroupCoords ?? []) {
+        const upper = checkCoord(c);
+        if (!upper) {
+          return {
+            ok: false,
+            errorCode: 'ILLEGAL_MOVE',
+            errorMessage: `高亮棋块坐标 ${c} 超出 ${boardSize}×${boardSize} 棋盘范围`
+          };
+        }
+        highlightedGroupCoords.push(upper);
+      }
+
+      const ghostStones: Array<{ player: 'B' | 'W'; coord: string }> = [];
+      for (const gs of args.ghostStones ?? []) {
+        const upper = checkCoord(gs.coord);
+        if (!upper) {
+          return {
+            ok: false,
+            errorCode: 'ILLEGAL_MOVE',
+            errorMessage: `拟补子坐标 ${gs.coord} 超出 ${boardSize}×${boardSize} 棋盘范围`
+          };
+        }
+        ghostStones.push({ player: gs.player, coord: upper });
+      }
+
+      session.setBoardOverlay({
+        annotations,
+        highlightedPoints,
+        highlightedGroupCoords,
+        ghostStones,
+        caption: args.caption
       });
       return {
         ok: true,
         data: {
-          workspaceMode: snap.workspaceMode,
-          boardSize: snap.boardSize,
-          stoneCount: snap.initialStones.length,
-          nextPlayer: snap.nextPlayer,
-          suspendedMatch: snap.suspendedMatch
+          annotationsCount: annotations.length,
+          highlightedPointsCount: highlightedPoints.length,
+          highlightedGroupCoordsCount: highlightedGroupCoords.length,
+          ghostStonesCount: ghostStones.length,
+          caption: args.caption ?? null
         }
       };
     }
   });
 
-  // 12. toggle_ownership_heatmap (M2.1: Ownership territory & dead-stone overlay)
-  registry.register({
-    name: 'toggle_ownership_heatmap',
-    description:
-      '【仅限用户明确要求在界面上打开或关闭热力图时调用】切换左侧棋盘的领地与死子热力图图层。若只是需要评估局面、判断死活或分析地盘大小，请调用 evaluate_position（已自带 ownershipReport），切勿擅自开启热力图。',
-    parameters: {
-      type: Type.OBJECT,
-      properties: {
-        enabled: {
-          type: Type.BOOLEAN,
-          description: 'true 开启热力图，false 关闭热力图'
-        }
-      },
-      required: ['enabled']
-    },
-    schema: z.object({
-      enabled: z.boolean()
-    }),
-    execute: async (args, { session }) => {
-      const { snapshot, report } = await session.toggleHeatmap(args.enabled);
-      return {
-        ok: true,
-        data: {
-          enabled: args.enabled,
-          workspaceMode: snapshot.workspaceMode,
-          report
-        }
-      };
-    }
-  });
-
-  // 14. import_sgf_content (M2.2: Import standard FF[4] SGF into study replay whiteboard)
-  registry.register({
-    name: 'import_sgf_content',
-    description:
-      '当用户在对话中直接粘贴 SGF 棋谱文本（以 "(;" 开头）时调用，解析 SGF 并挂起当前实战、切入临时白板打谱模式。',
-    parameters: {
-      type: Type.OBJECT,
-      properties: {
-        sgfContent: {
-          type: Type.STRING,
-          description: '完整的 SGF 棋谱文本（以 "(;" 开头）'
-        }
-      },
-      required: ['sgfContent']
-    },
-    schema: z.object({
-      sgfContent: z.string().min(1)
-    }),
-    execute: async (args, { session }) => {
-      try {
-        const { snapshot, meta } = session.importSgfToStudy(args.sgfContent, true);
-        return {
-          ok: true,
-          data: {
-            boardSize: snapshot.boardSize,
-            komi: snapshot.komi,
-            initialStonesCount: snapshot.initialStones.length,
-            meta,
-            suspendedMatch: snapshot.suspendedMatch
-          }
-        };
-      } catch (err) {
-        return {
-          ok: false,
-          error: err instanceof Error ? err.message : String(err)
-        };
-      }
-    }
-  });
-
-  // 15. search_go_patterns (Pattern Library search — returns metadata only, never raw SGF)
+  // 6. search_go_patterns (Read-only metadata search across 4,961 curated patterns)
   registry.register({
     name: 'search_go_patterns',
     description:
-      '从内置围棋教学资产库（4951 条已清洗打标的死活题、手筋、定式、职业名局与基础棋形）中检索棋谱元数据。当学生要求出死活题、学手筋、看定式或赏析名局时调用；仅返回结构化元数据与教学提示（不含原始 SGF），选中后再调用 load_go_pattern 摆盘。',
+      '从内置围棋教学资产库（死活题、手筋、定式、职业名局与基础棋形）中只读检索棋谱元数据，不修改左盘。命中后应先调用 read_go_pattern 审阅内容，确认支撑当前问题后再用 edit_whiteboard(operation="load_pattern") 写入白板。',
     parameters: {
       type: Type.OBJECT,
       properties: {
         keyword: {
           type: Type.STRING,
-          description: '检索关键词（空格分隔多个词），如："星位 小飞挂"、"点眼"、"打劫"、"赵治勋"、"AlphaGo"'
+          description: '检索关键词（空格分隔多个词），如："星位 小飞挂"、"点眼"、"打劫"、"征子"'
         },
         category: {
           type: Type.STRING,
@@ -1039,22 +601,10 @@ export function createCoachToolRegistry(): ToolRegistry {
           enum: ['corner_only', 'side_only', 'center_only', 'full_board'],
           description: '棋形空间区域类型（角部/边路/中腹/全局）'
         },
-        boardSize: {
-          type: Type.INTEGER,
-          description: '可选，限定棋盘路数（如 13 或 19）'
-        },
-        hasMarks: {
-          type: Type.BOOLEAN,
-          description: '可选，true 表示只检索带盘面字母/图形标注的棋谱'
-        },
-        random: {
-          type: Type.BOOLEAN,
-          description: '可选，true 表示在命中结果中随机抽题（适合学生要求“随机出一道死活题”）'
-        },
-        limit: {
-          type: Type.INTEGER,
-          description: '返回条数，默认 5，最大 10'
-        }
+        boardSize: { type: Type.INTEGER, description: '可选，限定棋盘路数（如 9、13 或 19）' },
+        hasMarks: { type: Type.BOOLEAN, description: '可选，true 表示只检索带盘面字母/图形标注的棋谱' },
+        random: { type: Type.BOOLEAN, description: '可选，true 表示在命中结果中随机抽题' },
+        limit: { type: Type.INTEGER, description: '返回条数，默认 5，最大 10' }
       }
     },
     schema: z.object({
@@ -1096,17 +646,17 @@ export function createCoachToolRegistry(): ToolRegistry {
     }
   });
 
-  // 16. load_go_pattern (Load a selected pattern from Pattern Library onto study whiteboard)
+  // 7. read_go_pattern (Stage 1 S1.3: Read-only inspection of a pattern's full parsed SGF content)
   registry.register({
-    name: 'load_go_pattern',
+    name: 'read_go_pattern',
     description:
-      '按 patternId 从内置教学资产库加载指定棋谱/死活题/定式/名局到临时白板（自动挂起当前实战），返回该条目的教学要点、标记字母与打谱步数信息。严禁编造不存在的 patternId，必须先通过 search_go_patterns 获取。',
+      '只读审阅内置资产库中某条棋谱（patternId）的完整解析内容：路数、贴目、先手、初始黑白子、主线着法与节点评语、分支概览、原谱标注。绝不修改左盘！用于在写白板之前判断该素材是否真正支撑用户的问题。',
     parameters: {
       type: Type.OBJECT,
       properties: {
         patternId: {
           type: Type.STRING,
-          description: '由 search_go_patterns 返回的条目 ID（如 sgf_2cfc68db24a5）'
+          description: '由 search_go_patterns 返回的条目 ID'
         }
       },
       required: ['patternId']
@@ -1114,7 +664,7 @@ export function createCoachToolRegistry(): ToolRegistry {
     schema: z.object({
       patternId: z.string().min(1)
     }),
-    execute: async (args, { session, patternLibrary, collector }) => {
+    execute: async (args, { patternLibrary }) => {
       if (!patternLibrary) {
         return {
           ok: false,
@@ -1130,62 +680,360 @@ export function createCoachToolRegistry(): ToolRegistry {
           errorMessage: `未找到题库条目：${args.patternId}`
         };
       }
-      const { snapshot, meta, pattern } = session.studyLoadPattern(record, true);
+      const summary = patternLibrary.getSummaryById(args.patternId)!;
+      try {
+        const doc = parseSgf(record.clean_sgf);
+        const treeSummary = summarizeSgfTreeForRead(doc.root);
+        const initialBlack = doc.root.setup?.addBlack ?? [];
+        const initialWhite = doc.root.setup?.addWhite ?? [];
+        return {
+          ok: true,
+          data: {
+            pattern: summary,
+            boardSize: doc.info.boardSize,
+            komi: doc.info.komi,
+            initialPlayer: doc.root.setup?.nextPlayer ?? doc.root.children[0]?.move?.player ?? record.initial_player,
+            initialBlack,
+            initialWhite,
+            rootComment: doc.root.comment ?? null,
+            rootAnnotations: doc.root.annotations ?? [],
+            ...treeSummary
+          }
+        };
+      } catch (err) {
+        return {
+          ok: false,
+          errorCode: 'TOOL_ERROR',
+          errorMessage: `解析条目 ${args.patternId} 的 SGF 失败：${err instanceof Error ? err.message : String(err)}`
+        };
+      }
+    }
+  });
 
-      // For short basic_shape teaching demos, also push mainline sequence as a clickable variation card
-      let demoMoves: Array<{ player: 'B' | 'W'; coord: string; caption: string }> | undefined;
-      if (record.category === 'basic_shape' && meta.totalSteps > 0 && meta.totalSteps <= 15) {
-        try {
-          const doc = parseSgf(record.clean_sgf);
-          const mainlineCoords: string[] = [];
-          let demoTitle = pattern.name;
-          let cursor = doc.root;
-          while (cursor.children.length > 0) {
-            cursor = cursor.children[0];
-            if (mainlineCoords.length === 0 && cursor.comment) {
-              demoTitle = cursor.comment;
-            }
-            if (cursor.move) {
-              mainlineCoords.push(cursor.move.coord);
-            }
-          }
-          if (mainlineCoords.length > 0) {
-            const pvDecoded = analyzePvSequence(snapshot.board, snapshot.nextPlayer, mainlineCoords, {
-              includeLocalCrops: false
-            });
-            demoMoves = pvDecoded.steps.map((s) => ({
-              player: s.player,
-              coord: s.coord,
-              caption: s.caption
-            }));
-            if (demoMoves.length > 0) {
-              collector.variations.push({
-                variationId: randomUUID().slice(0, 8),
-                title: demoTitle,
-                baseTurn: 0,
-                baseBoard: cloneBoard(snapshot.board),
-                moves: demoMoves,
-                description: pattern.purpose
-              });
-            }
-          }
-        } catch {
-          // Non-fatal: SGF replay bar still provides full step navigation
+  // 8. edit_whiteboard (Stage 1 S1.3: Unified single write primitive for the whiteboard)
+  registry.register({
+    name: 'edit_whiteboard',
+    description:
+      '唯一的白板编辑器写入工具（自动挂起原实战并切到临时白板，绝不改动实战主局）。通过 operation 控制操作：\n' +
+      '- operation="patch"：在当前白板增量增删子或改先手（传 addStones / removeCoords / nextPlayer，最安全常用）；\n' +
+      '- operation="load_pattern"：将经 read_go_pattern 审阅确认的 patternId 写入白板（可选 includeMoves=false 只摆题干不带解答步进）；\n' +
+      '- operation="setup"：清空并按明确坐标从零摆盘（传 boardSize / initialStones / initialPlayer / komi；严禁凭空编造死活或定式）。',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        operation: {
+          type: Type.STRING,
+          enum: ['patch', 'load_pattern', 'setup'],
+          description: '白板写入模式：patch（增量增删子）、load_pattern（载入已审阅题库条目）、setup（按坐标全新摆盘）'
+        },
+        addStones: {
+          type: Type.ARRAY,
+          items: {
+            type: Type.OBJECT,
+            properties: {
+              player: { type: Type.STRING, enum: ['B', 'W'] },
+              coord: { type: Type.STRING }
+            },
+            required: ['player', 'coord']
+          },
+          description: '[仅 patch] 要新增或覆盖的黑白子列表'
+        },
+        removeCoords: {
+          type: Type.ARRAY,
+          items: { type: Type.STRING },
+          description: '[仅 patch] 要移除棋子的坐标列表'
+        },
+        nextPlayer: {
+          type: Type.STRING,
+          enum: ['B', 'W'],
+          description: '[仅 patch] 修改接下来轮到哪方走'
+        },
+        patternId: {
+          type: Type.STRING,
+          description: '[仅 load_pattern] 经 read_go_pattern 审阅确认的条目 ID'
+        },
+        includeMoves: {
+          type: Type.BOOLEAN,
+          description: '[仅 load_pattern] 是否连带 SGF 步进谱一起载入（默认 true；false 则只摆初始题干）'
+        },
+        boardSize: {
+          type: Type.INTEGER,
+          description: '[仅 setup] 棋盘路数（9、13 或 19）'
+        },
+        initialStones: {
+          type: Type.ARRAY,
+          items: {
+            type: Type.OBJECT,
+            properties: {
+              player: { type: Type.STRING, enum: ['B', 'W'] },
+              coord: { type: Type.STRING }
+            },
+            required: ['player', 'coord']
+          },
+          description: '[仅 setup] 要摆在白板上的全量黑白子坐标列表'
+        },
+        initialPlayer: {
+          type: Type.STRING,
+          enum: ['B', 'W'],
+          description: '[仅 setup] 先手方，默认 B'
+        },
+        komi: {
+          type: Type.NUMBER,
+          description: '[仅 setup] 贴目，残局/局部演示可设 0，默认 7.5'
+        },
+        annotations: {
+          type: Type.ARRAY,
+          items: {
+            type: Type.OBJECT,
+            properties: {
+              coord: { type: Type.STRING },
+              kind: { type: Type.STRING, enum: ['circle', 'triangle', 'square', 'label'] },
+              color: { type: Type.STRING, enum: ['red', 'green', 'blue', 'amber'] },
+              text: { type: Type.STRING }
+            },
+            required: ['coord', 'kind']
+          },
+          description: '[仅 patch / setup] 可选同步设置的盘面标注'
         }
+      },
+      required: ['operation']
+    },
+    schema: EditWhiteboardSchema,
+    execute: async (args, { session, patternLibrary }) => {
+      if (args.operation === 'patch') {
+        const snap = session.studyPatchPosition({
+          addStones: args.addStones,
+          removeCoords: args.removeCoords,
+          nextPlayer: args.nextPlayer,
+          annotations: args.annotations?.map((a) => ({ ...a, color: a.color ?? 'green' })),
+          fromAgent: true
+        });
+        return {
+          ok: true,
+          data: {
+            operation: 'patch',
+            workspaceMode: snap.workspaceMode,
+            boardSize: snap.boardSize,
+            stoneCount: snap.initialStones.length,
+            nextPlayer: snap.nextPlayer,
+            suspendedMatch: snap.suspendedMatch
+          }
+        };
       }
 
+      if (args.operation === 'load_pattern') {
+        if (!patternLibrary) {
+          return {
+            ok: false,
+            errorCode: 'NOT_FOUND',
+            errorMessage: '围棋教学资产库尚未加载'
+          };
+        }
+        const record = patternLibrary.getById(args.patternId);
+        if (!record) {
+          return {
+            ok: false,
+            errorCode: 'NOT_FOUND',
+            errorMessage: `未找到题库条目：${args.patternId}`
+          };
+        }
+        const { snapshot, meta, pattern } = session.studyLoadPattern(record, true, {
+          includeMoves: args.includeMoves ?? true
+        });
+        return {
+          ok: true,
+          data: {
+            operation: 'load_pattern',
+            pattern,
+            includeMoves: args.includeMoves ?? true,
+            boardSize: snapshot.boardSize,
+            initialPlayer: snapshot.initialPlayer,
+            initialStonesCount: snapshot.initialStones.length,
+            totalSteps: meta.totalSteps,
+            hasBranches: meta.hasBranches,
+            currentComment: meta.currentComment,
+            suspendedMatch: snapshot.suspendedMatch
+          }
+        };
+      }
+
+      const snap = session.studySetupPosition({
+        boardSize: args.boardSize,
+        initialStones: args.initialStones,
+        initialPlayer: args.initialPlayer ?? 'B',
+        komi: args.komi ?? 7.5,
+        annotations: args.annotations?.map((a) => ({ ...a, color: a.color ?? 'green' })),
+        subMode: 'explore',
+        fromAgent: true
+      });
       return {
         ok: true,
         data: {
-          pattern,
-          boardSize: snapshot.boardSize,
-          initialPlayer: snapshot.initialPlayer,
-          initialStonesCount: snapshot.initialStones.length,
-          totalSteps: meta.totalSteps,
-          hasBranches: meta.hasBranches,
-          currentComment: meta.currentComment,
-          demoMoves,
-          suspendedMatch: snapshot.suspendedMatch
+          operation: 'setup',
+          workspaceMode: snap.workspaceMode,
+          boardSize: snap.boardSize,
+          stoneCount: snap.initialStones.length,
+          nextPlayer: snap.nextPlayer,
+          suspendedMatch: snap.suspendedMatch
+        }
+      };
+    }
+  });
+
+  // 9. load_skill (Stage 2: Progressive disclosure of domain methodology & references)
+  registry.register({
+    name: 'load_skill',
+    description:
+      '按需加载指定 Skill 的方法论文档（SKILL.md）或其 references 目录下的参考资料。接到具体围棋任务或 UI 操作咨询时，先按目录加载对应 Skill 再行动。',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        name: {
+          type: Type.STRING,
+          description: 'Skill 名称（如 life-and-death-proof、pattern-teaching、ui-guide）'
+        },
+        referenceFile: {
+          type: Type.STRING,
+          description: '可选：读取该 Skill 下 references/ 中的特定参考文件名（如 workspace_controls.md）'
+        }
+      },
+      required: ['name']
+    },
+    schema: z.object({
+      name: z.string().min(1),
+      referenceFile: z.string().min(1).optional()
+    }),
+    execute: async (args, { skillManager }) => {
+      if (!skillManager) {
+        return {
+          ok: false,
+          errorCode: 'NOT_FOUND',
+          errorMessage: 'Skill 系统尚未加载'
+        };
+      }
+      return skillManager.loadSkill(args.name, args.referenceFile);
+    }
+  });
+
+  // 10. run_skill_script (Stage 2: Whitelisted pre-tested script runner — NO open bash)
+  registry.register({
+    name: 'run_skill_script',
+    description:
+      '受控执行白名单内的 Skill 预置确定性脚本（仅限 skills/<skillName>/scripts/ 下已有脚本，系统自动通过 stdin 注入当前盘面与选区 JSON，并返回结构化 JSON 结果；超时自动返回 TIMEOUT 诚实信号）。',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        skillName: {
+          type: Type.STRING,
+          description: '所属 Skill 名称（如 life-and-death-proof）'
+        },
+        scriptName: {
+          type: Type.STRING,
+          description: '脚本文件名（如 check_preconditions.mjs）'
+        },
+        input: {
+          type: Type.OBJECT,
+          description: '可选：传给脚本的 JSON 参数对象'
+        },
+        timeoutMs: {
+          type: Type.INTEGER,
+          description: '可选：超时毫秒数（500–15000，默认 5000）'
+        }
+      },
+      required: ['skillName', 'scriptName']
+    },
+    schema: z.object({
+      skillName: z.string().min(1),
+      scriptName: z.string().min(1),
+      input: z.record(z.unknown()).optional(),
+      timeoutMs: z.number().int().min(500).max(15_000).optional()
+    }),
+    execute: async (args, { session, skillManager }) => {
+      if (!skillManager) {
+        return {
+          ok: false,
+          errorCode: 'NOT_FOUND',
+          errorMessage: 'Skill 系统尚未加载'
+        };
+      }
+      const snap = session.getSnapshot();
+      return skillManager.runSkillScript({
+        skillName: args.skillName,
+        scriptName: args.scriptName,
+        input: args.input,
+        timeoutMs: args.timeoutMs,
+        boardContext: {
+          boardSize: snap.boardSize,
+          board: snap.board,
+          nextPlayer: snap.nextPlayer,
+          koPoint: snap.koPoint,
+          boardHash: session.getActiveBoardHash(),
+          boardSelection: snap.boardSelection
+        }
+      });
+    }
+  });
+
+  // 11. ask_human (Stage 2: Universal HITL suspend-and-resume negotiation primitive)
+  registry.register({
+    name: 'ask_human',
+    description:
+      '通用人工介入（Human-in-the-Loop）提问原语：当遇到需求不明确、多候选需用户挑选、求解前置条件或边界拿不准、漏风补子需确认、或收尾方式需拍板时，调用本工具暂停推理并向用户发问。若需要先在左盘标出参考点/拟补子，可先调用 board_overlay 再调用 ask_human。用户回复或提交左盘选区后，系统会自动从断点续跑。',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        question: {
+          type: Type.STRING,
+          description: '清晰、简洁地说明当前疑问或需用户拍板的事项'
+        },
+        options: {
+          type: Type.ARRAY,
+          items: {
+            type: Type.OBJECT,
+            properties: {
+              id: { type: Type.STRING },
+              label: { type: Type.STRING },
+              description: { type: Type.STRING }
+            },
+            required: ['id', 'label']
+          },
+          description: '可选：供用户快速点击的选项列表（用户始终也可以自由打字回复）'
+        },
+        multiSelect: {
+          type: Type.BOOLEAN,
+          description: '可选：是否允许多选，默认 false'
+        },
+        expectBoardInput: {
+          type: Type.STRING,
+          enum: ['none', 'selection'],
+          description: '可选：none（默认，纯对话/选项回复）或 selection（提示用户在左盘微调并提交 BoardSelection 选区）'
+        }
+      },
+      required: ['question']
+    },
+    schema: z.object({
+      question: z.string().min(1).max(600),
+      options: z
+        .array(
+          z.object({
+            id: z.string().min(1).max(40),
+            label: z.string().min(1).max(80),
+            description: z.string().max(160).optional()
+          })
+        )
+        .max(6)
+        .optional(),
+      multiSelect: z.boolean().optional(),
+      expectBoardInput: z.enum(['none', 'selection']).optional()
+    }),
+    execute: async (args) => {
+      return {
+        ok: true,
+        data: {
+          awaitingHumanInput: true,
+          question: args.question,
+          optionsCount: args.options?.length ?? 0,
+          expectBoardInput: args.expectBoardInput ?? 'none'
         }
       };
     }

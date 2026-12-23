@@ -1,5 +1,6 @@
 import { create } from 'zustand';
 import type {
+  BoardSelection,
   BoardSize,
   ClientMessage,
   LocalRegion,
@@ -13,6 +14,8 @@ import type {
   StudySubMode,
   VariationCard
 } from '@katago-coach/shared';
+
+export type SelectionToolMode = 'points' | 'target_group' | 'safe_group' | 'patch_B' | 'patch_W';
 
 interface ToastMessage {
   kind: 'info' | 'error';
@@ -44,7 +47,9 @@ interface GameStore {
   prediction: MovePredictionResult | null;
   predictionLoadingCoord: string | null;
   activePredictionRequestId: string | null;
+  selectionTool: SelectionToolMode | null;
   connect: () => void;
+  setSelectionTool: (tool: SelectionToolMode | null) => void;
   setPendingCoord: (coord: string | null) => void;
   setPredictionEnabled: (enabled: boolean) => void;
   setPredictionVisits: (visits: number) => void;
@@ -97,6 +102,15 @@ interface GameStore {
   exportSgf: () => void;
   sgfStep: (options: { step?: number; delta?: number }) => void;
   sgfSelectBranch: (branchIndex: number) => void;
+  updateSelection: (selection: BoardSelection | null) => void;
+  clearOverlay: () => void;
+  respondHumanQuestion: (payload: {
+    questionId: string;
+    selectedOptionIds?: string[];
+    freeText?: string;
+    includeBoardSelection?: boolean;
+    cancel?: boolean;
+  }) => void;
 }
 
 let socket: WebSocket | null = null;
@@ -122,6 +136,9 @@ export const useGameStore = create<GameStore>((set, get) => ({
   prediction: null,
   predictionLoadingCoord: null,
   activePredictionRequestId: null,
+  selectionTool: null,
+
+  setSelectionTool: (tool) => set({ selectionTool: tool, pendingCoord: null }),
 
   showToast: (kind, text) => {
     if (toastTimer) clearTimeout(toastTimer);
@@ -247,11 +264,16 @@ export const useGameStore = create<GameStore>((set, get) => ({
               prevState.studyState?.subMode !== msg.state.studyState?.subMode ||
               prevState.lastMove?.coord !== msg.state.lastMove?.coord ||
               prevState.initialStones.length !== msg.state.initialStones.length;
+            const wantsSelectionInput =
+              msg.state.pendingHumanQuestion?.expectBoardInput === 'selection' &&
+              prevState?.pendingHumanQuestion?.questionId !==
+                msg.state.pendingHumanQuestion.questionId;
             set({
               state: msg.state,
               pendingCoord: null,
               isSubmitting: false,
               activeVariation: modeOrSizeChanged ? null : get().activeVariation,
+              ...(wantsSelectionInput && !get().selectionTool ? { selectionTool: 'points' } : {}),
               ...(positionChanged
                 ? {
                     prediction: null,
@@ -260,7 +282,9 @@ export const useGameStore = create<GameStore>((set, get) => ({
                   }
                 : {}),
               toolStatus:
-                msg.state.controlState === 'USER_PLAYING' || msg.state.controlState === 'FREE_STUDY'
+                msg.state.controlState === 'USER_PLAYING' ||
+                msg.state.controlState === 'FREE_STUDY' ||
+                msg.state.controlState === 'AWAITING_HUMAN_INPUT'
                   ? null
                   : get().toolStatus
             });
@@ -406,5 +430,13 @@ export const useGameStore = create<GameStore>((set, get) => ({
   sgfStep: (options) =>
     get().send({ type: 'USER_SGF_STEP', step: options.step, delta: options.delta }),
   sgfSelectBranch: (branchIndex) =>
-    get().send({ type: 'USER_SGF_SELECT_BRANCH', branchIndex })
+    get().send({ type: 'USER_SGF_SELECT_BRANCH', branchIndex }),
+  updateSelection: (selection) =>
+    get().send({ type: 'USER_UPDATE_SELECTION', selection }),
+  clearOverlay: () => get().send({ type: 'USER_CLEAR_OVERLAY' }),
+  respondHumanQuestion: (payload) =>
+    get().send({
+      type: 'USER_RESPOND_HUMAN_QUESTION',
+      ...payload
+    })
 }));

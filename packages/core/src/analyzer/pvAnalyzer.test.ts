@@ -161,7 +161,7 @@ describe('M2.1.5: PV tactical analyzer, move ownership diff & eval cache', () =>
       await rm(tmpDir, { recursive: true, force: true });
     });
 
-    it('reuses same-position cache on repeated evaluate_position and avoids extra KataGo call after play_move_for_user', async () => {
+    it('reuses same-position cache on repeated evaluate_position without extra KataGo calls', async () => {
       const session = new GameSessionManager({
         storage,
         katagoEngine: spyEngine,
@@ -186,18 +186,6 @@ describe('M2.1.5: PV tactical analyzer, move ownership diff & eval cache', () =>
       const r2 = await scheduler.schedule('evaluate_position', {}, { session, katagoEngine: spyEngine, collector });
       expect(r2.ok).toBe(true);
       expect(r2.data?.fromCache).toBe(true);
-      expect(analyzeCalls).toHaveLength(1);
-
-      // 3. play_move_for_user also hits same-position cache -> STILL 1 call!
-      const assisted = await scheduler.schedule('play_move_for_user', {}, { session, katagoEngine: spyEngine, collector });
-      expect(assisted.ok).toBe(true);
-      expect(analyzeCalls).toHaveLength(1);
-
-      // 4. Immediately asking "为什么要下这里？" -> evaluate_position reuses turn-T Top-1 snapshot -> STILL 1 call!
-      const whyRes = await scheduler.schedule('evaluate_position', {}, { session, katagoEngine: spyEngine, collector });
-      expect(whyRes.ok).toBe(true);
-      expect(whyRes.data?.fromCache).toBe(true);
-      expect(whyRes.data?.reusedAssistedTopMoveSnapshot).toBe(true);
       expect(analyzeCalls).toHaveLength(1);
     });
 

@@ -27,6 +27,7 @@ import {
   RealKataGoEngine,
   RemoteKataGoEngine,
   SessionError,
+  SkillManager,
   SwitchableKataGoEngine,
   type CoachConfig,
   type KataGoEngine,
@@ -40,6 +41,7 @@ import {
   getColabSessionUrl,
   persistKatagoConfig,
   pingColabKeepalive,
+  stopColabSession,
   type ColabEnvCheckResult,
   type ColabDeployResult,
   type ColabTunnelHealth
@@ -63,6 +65,7 @@ export interface CreateServerOptions {
     deploy?: () => Promise<ColabDeployResult>;
     getSessionUrl?: () => Promise<string | null>;
     keepalive?: () => Promise<boolean>;
+    stop?: () => Promise<{ stopped: boolean; output: string }>;
   };
 }
 
@@ -164,6 +167,16 @@ export async function createServer(options: CreateServerOptions = {}): Promise<S
     }
   }
 
+  const skillManager = new SkillManager({ skillsDir: path.resolve(workspaceRoot, 'skills') });
+  try {
+    await skillManager.load();
+  } catch (err) {
+    console.warn(
+      '[SkillManager] Failed to load skills directory:',
+      err instanceof Error ? err.message : String(err)
+    );
+  }
+
   const session =
     options.session ?? new GameSessionManager({ storage, katagoEngine, hasHumanModel });
   const registry = createCoachToolRegistry();
@@ -172,6 +185,7 @@ export async function createServer(options: CreateServerOptions = {}): Promise<S
     session,
     katagoEngine,
     patternLibrary,
+    skillManager,
     registry,
     scheduler,
     llmClient
@@ -212,6 +226,7 @@ export async function createServer(options: CreateServerOptions = {}): Promise<S
   const runColabDeploy = options.colabOps?.deploy ?? (() => deployColabKataGo(workspaceRoot, 'katago-gpu'));
   const fetchColabUrl = options.colabOps?.getSessionUrl ?? (() => getColabSessionUrl('katago-gpu'));
   const runColabKeepalive = options.colabOps?.keepalive ?? (() => pingColabKeepalive('katago-gpu'));
+  const runColabStop = options.colabOps?.stop ?? (() => stopColabSession('katago-gpu'));
   const keepaliveIntervalMs = options.colabKeepaliveIntervalMs ?? 4 * 60 * 1000;
 
   let colabDeployInFlight = false;
@@ -547,6 +562,70 @@ export async function createServer(options: CreateServerOptions = {}): Promise<S
     }
   });
 
+  app.post('/api/katago/colab/stop', async (_request, reply) => {
+    if (colabDeployInFlight) {
+      return reply.code(409).send({
+        ok: false,
+        error: 'Colab 后端正在部署中，请稍候再释放。'
+      });
+    }
+
+    try {
+      await runColabStop();
+      stopColabKeepalive();
+      backendState.remoteUrl = '';
+      lastKeepaliveAt = null;
+      lastKeepaliveOk = null;
+
+      let fallbackNote = '';
+      if (backendState.mode === 'colab') {
+        const localReady =
+          Boolean(backendState.mainModelPath) &&
+          (await fileExists(backendState.mainModelPath)) &&
+          (await fileExists(backendState.configPath));
+
+        if (localReady) {
+          await katagoEngine.swap(
+            new RealKataGoEngine({
+              binaryPath: backendState.binaryPath || 'katago',
+              args: buildKataGoAnalysisArgs({
+                configPath: backendState.configPath,
+                mainModelPath: backendState.mainModelPath,
+                humanModelPath: backendState.humanModelPath || undefined
+              })
+            })
+          );
+          backendState.mode = 'real';
+          session.setHasHumanModel(Boolean(backendState.humanModelPath));
+          fallbackNote = '，已自动切回本地 KataGo 后端';
+        } else {
+          await katagoEngine.swap(new MockKataGoEngine({ fixturesDir }));
+          backendState.mode = 'mock';
+          session.setHasHumanModel(true);
+          fallbackNote = '，已自动切回 Mock 演示模式';
+        }
+      }
+
+      if (configPath) {
+        await persistKatagoConfig(configPath, workspaceRoot, {
+          mode: backendState.mode,
+          remoteUrl: ''
+        });
+      }
+
+      return {
+        ok: true,
+        mode: backendState.mode,
+        message: `Google Colab GPU 实例已释放${fallbackNote}。`
+      };
+    } catch (err: unknown) {
+      return reply.code(500).send({
+        ok: false,
+        error: err instanceof Error ? err.message : String(err)
+      });
+    }
+  });
+
   app.get('/ws', { websocket: true }, (socket) => {
     clients.add(socket);
     sendJson(socket, { type: 'STATE_SYNC', state: session.getSnapshot() });
@@ -644,13 +723,7 @@ export async function createServer(options: CreateServerOptions = {}): Promise<S
                 break;
               case 'release_control':
               case 'cancel':
-                await session.releaseBoardControl();
-                break;
-              case 'let_ai_respond':
-                await session.releaseBoardControl({ onPendingAiTurn: 'let_ai_play' });
-                break;
-              case 'undo_assisted_move':
-                await session.releaseBoardControl({ onPendingAiTurn: 'undo_assisted_move' });
+                session.exitAgentConversation();
                 break;
               case 'select_region':
                 session.enterRegionSelecting();
@@ -844,6 +917,21 @@ export async function createServer(options: CreateServerOptions = {}): Promise<S
             break;
           case 'USER_SGF_SELECT_BRANCH':
             session.sgfSelectBranch(msg.branchIndex);
+            break;
+          case 'USER_UPDATE_SELECTION':
+            session.setBoardSelection(msg.selection);
+            break;
+          case 'USER_CLEAR_OVERLAY':
+            session.clearBoardOverlay();
+            break;
+          case 'USER_RESPOND_HUMAN_QUESTION':
+            await agent.resumeHumanQuestion({
+              questionId: msg.questionId,
+              selectedOptionIds: msg.selectedOptionIds,
+              freeText: msg.freeText,
+              includeBoardSelection: msg.includeBoardSelection,
+              cancel: msg.cancel
+            });
             break;
         }
       } catch (err: unknown) {

@@ -263,7 +263,7 @@ describe('M2.1: InitialBoard, Scheme B Study Whiteboard & Ownership Heatmap', ()
     expect(matchSnap.heatmap).toBeNull();
   });
 
-  it('migrates match user prompt to ephemeral study chat when Agent calls load_go_pattern', async () => {
+  it('migrates match user prompt to ephemeral study chat when Agent calls edit_whiteboard(load_pattern) and auto-unlocks', async () => {
     const session = new GameSessionManager({
       storage,
       katagoEngine: engine,
@@ -301,16 +301,37 @@ describe('M2.1: InitialBoard, Scheme B Study Whiteboard & Ownership Heatmap', ()
         if (callCount === 1) {
           return {
             text: '',
-            functionCalls: [{ name: 'load_go_pattern', args: { patternId: 'sgf_ladder_demo' } }],
+            functionCalls: [
+              { name: 'read_go_pattern', args: { patternId: 'sgf_ladder_demo' } }
+            ],
             rawParts: [
-              { functionCall: { name: 'load_go_pattern', args: { patternId: 'sgf_ladder_demo' } } }
+              { functionCall: { name: 'read_go_pattern', args: { patternId: 'sgf_ladder_demo' } } }
+            ]
+          };
+        }
+        if (callCount === 2) {
+          return {
+            text: '',
+            functionCalls: [
+              {
+                name: 'edit_whiteboard',
+                args: { operation: 'load_pattern', patternId: 'sgf_ladder_demo' }
+              }
+            ],
+            rawParts: [
+              {
+                functionCall: {
+                  name: 'edit_whiteboard',
+                  args: { operation: 'load_pattern', patternId: 'sgf_ladder_demo' }
+                }
+              }
             ]
           };
         }
         return {
-          text: '已在白板上为你摆好“征子”演示图形，你可以点击下方变化图步进观看。',
+          text: '已在白板上为你摆好“征子”演示图形，你可以用下方打谱条步进观看。',
           functionCalls: [],
-          rawParts: [{ text: '已在白板上为你摆好“征子”演示图形，你可以点击下方变化图步进观看。' }]
+          rawParts: [{ text: '已在白板上为你摆好“征子”演示图形，你可以用下方打谱条步进观看。' }]
         };
       }
     };
@@ -328,9 +349,9 @@ describe('M2.1: InitialBoard, Scheme B Study Whiteboard & Ownership Heatmap', ()
 
     const studySnap = session.getSnapshot();
     expect(studySnap.workspaceMode).toBe('study');
+    expect(studySnap.controlState).toBe('FREE_STUDY');
     expect(studySnap.studyState?.activePattern?.id).toBe('sgf_ladder_demo');
     expect(studySnap.chatMessages).toHaveLength(2);
-    expect(studySnap.chatMessages[1].variations).toHaveLength(1);
     expect(studySnap.chatMessages[1].choices?.some((c) => c.action === 'return_to_match')).toBe(true);
 
     // Return to match -> match chat was NOT polluted and hasUnsavedChanges remains false!
